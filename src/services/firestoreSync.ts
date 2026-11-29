@@ -703,9 +703,7 @@ export const firestoreSync = {
       console.warn('[Firestore] Error fetching notification preferences:', err);
     }
 
-    const defaultPrefs = this.getDefaultNotificationPreferences(userId);
-    this.saveNotificationPreferences(userId, defaultPrefs).catch(() => {});
-    return defaultPrefs;
+    return this.getDefaultNotificationPreferences(userId);
   },
 
   /**
@@ -997,6 +995,7 @@ export const firestoreSync = {
     userEmail?: string,
     deps?: {
       readAccountDoc?: (docId: string) => Promise<{ exists: boolean; data: Record<string, any> | null }>;
+      allowLegacyDirectRead?: boolean;
     }
   ): Promise<BalanceMetrics | null> {
     if (!userId) return null;
@@ -1017,6 +1016,7 @@ export const firestoreSync = {
         userId,
         userAccountNumber,
         userEmail,
+        skipLegacyDirectRead: deps?.allowLegacyDirectRead ? false : !deps?.readAccountDoc,
         readAccountDoc,
       });
     } catch (err) {
@@ -1529,13 +1529,18 @@ export const firestoreSync = {
     if (!userId || !db) return () => {};
     try {
       const cleanAcc = sanitizeAccountNumber(userAccountNumber);
+      // Customer Firestore rules only permit reading accounts/{uid} directly (never accounts/{permanentAccountNumber}).
+      // Skip attaching guaranteed-to-fail permission-denied legacy listeners and delegate zero/missing UID checks
+      // to authenticated /api/accounts/balance via onNeedsBackendVerification.
       const coordinator = createAccountSnapshotCoordinator({
         uid: userId,
         legacyAccNumber: cleanAcc || undefined,
         userEmail,
+        skipLegacyListener: true,
         onUpdate,
         onError,
         onLegacyPermissionDenied: onBackendFallback,
+        onNeedsBackendVerification: onBackendFallback,
       });
 
       const accRef = doc(db, 'accounts', userId);
@@ -1550,32 +1555,10 @@ export const firestoreSync = {
         }
       );
 
-      let unsubLegacy: (() => void) | null = null;
-      if (cleanAcc && cleanAcc !== userId) {
-        const legacyRef = doc(db, 'accounts', cleanAcc);
-        unsubLegacy = onSnapshot(
-          legacyRef,
-          (snap) => {
-            coordinator.onLegacySnapshot(snap.exists(), snap.exists() ? snap.data() : null);
-          },
-          (err) => {
-            if (!isFirestorePermissionDeniedError(err)) {
-              console.warn('[Firestore] Legacy account balances listener note:', err);
-            }
-            coordinator.onLegacyError(err);
-          }
-        );
-      }
-
       return () => {
         try {
           unsubUid();
         } catch {}
-        if (unsubLegacy) {
-          try {
-            unsubLegacy();
-          } catch {}
-        }
       };
     } catch (err) {
       console.warn('[Firestore] Error subscribing to account balances:', err);

@@ -121,10 +121,29 @@ export interface AdminSessionVerificationResult {
   recoverable?: boolean;
 }
 
+export type BalanceSyncErrorCategory =
+  | 'OK'
+  | 'AUTH_FAILURE'
+  | 'PERMISSION_FAILURE'
+  | 'ACCOUNT_NOT_FOUND'
+  | 'QUOTA_EXCEEDED'
+  | 'NETWORK_FAILURE'
+  | 'BACKEND_UNAVAILABLE'
+  | 'UNEXPECTED_ERROR';
+
+export interface BalanceMetricsFetchResult {
+  ok: boolean;
+  metrics: BalanceMetrics | null;
+  category: BalanceSyncErrorCategory;
+  httpStatus?: number;
+  backendCode?: string;
+  message?: string;
+}
+
 let inflightAdminVerifyPromise: Promise<AdminSessionVerificationResult> | null = null;
 let inflightAdminVerifyKey: string | null = null;
 let lastVerifiedAdminCache: { key: string; result: AdminSessionVerificationResult; verifiedAt: number } | null = null;
-const inflightBackendBalanceRequests = new Map<string, Promise<BalanceMetrics | null>>();
+const inflightBackendBalanceRequests = new Map<string, Promise<BalanceMetricsFetchResult>>();
 
 export function invalidateAdminVerificationCache(): void {
   inflightAdminVerifyPromise = null;
@@ -1169,7 +1188,7 @@ export const api = {
     }
   },
 
-  async getBalanceMetrics(
+  async getBalanceMetricsDetailed(
     userId: string,
     userAccountNumber?: string,
     options?: {
@@ -1181,8 +1200,15 @@ export const api = {
       fetchFn?: (endpoint: string, init?: RequestInit) => Promise<Response>;
       getAuthHeadersFn?: (forceRefresh?: boolean) => Promise<Record<string, string>>;
     }
-  ): Promise<BalanceMetrics | null> {
-    if (!userId) return null;
+  ): Promise<BalanceMetricsFetchResult> {
+    if (!userId) {
+      return {
+        ok: false,
+        metrics: null,
+        category: 'AUTH_FAILURE',
+        message: 'Authentication required to retrieve live balance.',
+      };
+    }
 
     // 1. Check permanent Firestore record first only when it holds an authoritative positive balance.
     // Never treat an empty/zero client UID document as authoritative without backend verification,
@@ -1197,7 +1223,11 @@ export const api = {
           firestoreMetrics.accounts.length > 0 &&
           hasAnyPositiveBalance(firestoreMetrics)
         ) {
-          return firestoreMetrics;
+          return {
+            ok: true,
+            metrics: firestoreMetrics,
+            category: 'OK',
+          };
         }
       } catch {
         // Continue to authenticated backend API fallback
@@ -1210,7 +1240,7 @@ export const api = {
       return existingInflight;
     }
 
-    const requestPromise = (async (): Promise<BalanceMetrics | null> => {
+    const requestPromise = (async (): Promise<BalanceMetricsFetchResult> => {
       try {
         const buildHeaders = options?.getAuthHeadersFn || getAuthHeaders;
         const res = await fetchWithFreshAuthRetry(
@@ -1263,13 +1293,120 @@ export const api = {
                 },
               ];
             }
-            return data;
+            return {
+              ok: true,
+              metrics: data,
+              category: 'OK',
+              httpStatus: res.status,
+            };
           }
+          return {
+            ok: false,
+            metrics: null,
+            category: 'UNEXPECTED_ERROR',
+            httpStatus: res.status,
+            message: 'Unexpected balance response received while syncing your live ledger.',
+          };
         }
-      } catch {
-        // Backend unavailable
+
+        const errPayload = await parseJsonResponse<{ code?: string; error?: string }>(res, {});
+        const backendCode = typeof errPayload?.code === 'string' ? errPayload.code.trim() : undefined;
+        const rawErr = String(errPayload?.error || '').toLowerCase();
+
+        if (res.status === 401 || backendCode === 'UNAUTHORIZED') {
+          return {
+            ok: false,
+            metrics: null,
+            category: 'AUTH_FAILURE',
+            httpStatus: res.status,
+            backendCode,
+            message: 'Session verification expired — please sign in again if live balances do not refresh.',
+          };
+        }
+
+        if (res.status === 403 || backendCode === 'FORBIDDEN') {
+          return {
+            ok: false,
+            metrics: null,
+            category: 'PERMISSION_FAILURE',
+            httpStatus: res.status,
+            backendCode,
+            message: 'Access to this account balance could not be authorized for the current session.',
+          };
+        }
+
+        if (res.status === 404 || backendCode === 'ACCOUNT_NOT_FOUND') {
+          return {
+            ok: false,
+            metrics: null,
+            category: 'ACCOUNT_NOT_FOUND',
+            httpStatus: res.status,
+            backendCode: backendCode || 'ACCOUNT_NOT_FOUND',
+            message: 'Account ledger record is pending provisioning — displaying saved balance if available.',
+          };
+        }
+
+        if (
+          res.status === 429 ||
+          backendCode === 'RESOURCE_EXHAUSTED' ||
+          rawErr.includes('quota') ||
+          rawErr.includes('resource_exhausted')
+        ) {
+          return {
+            ok: false,
+            metrics: null,
+            category: 'QUOTA_EXCEEDED',
+            httpStatus: res.status,
+            backendCode: backendCode || 'RESOURCE_EXHAUSTED',
+            message: 'Live balance service is experiencing high demand — displaying saved balance while reconnecting.',
+          };
+        }
+
+        if (
+          res.status === 502 ||
+          res.status === 503 ||
+          res.status === 504 ||
+          backendCode === 'FIRESTORE_NOT_CONFIGURED' ||
+          backendCode === 'FIRESTORE_UNAVAILABLE'
+        ) {
+          return {
+            ok: false,
+            metrics: null,
+            category: 'BACKEND_UNAVAILABLE',
+            httpStatus: res.status,
+            backendCode,
+            message: 'Live Monvera ledger is temporarily reconnecting — displaying your last saved balance.',
+          };
+        }
+
+        return {
+          ok: false,
+          metrics: null,
+          category: res.status >= 500 ? 'BACKEND_UNAVAILABLE' : 'UNEXPECTED_ERROR',
+          httpStatus: res.status,
+          backendCode,
+          message: 'Temporarily unable to verify live ledger balance — displaying saved balance while reconnecting.',
+        };
+      } catch (err: any) {
+        const rawMsg = String(err?.message || '').toLowerCase();
+        const isNetwork =
+          !rawMsg ||
+          rawMsg.includes('failed to fetch') ||
+          rawMsg.includes('network') ||
+          rawMsg.includes('load failed') ||
+          rawMsg.includes('timeout') ||
+          rawMsg.includes('abort') ||
+          err?.name === 'TypeError' ||
+          err?.name === 'AbortError';
+        return {
+          ok: false,
+          metrics: null,
+          category: isNetwork ? 'NETWORK_FAILURE' : 'UNEXPECTED_ERROR',
+          message: isNetwork
+            ? 'Network connection interrupted while checking your live ledger — reconnecting automatically.'
+            : 'Temporarily unable to verify live ledger balance — displaying saved balance while reconnecting.',
+        };
       }
-      return null;
     })();
 
     inflightBackendBalanceRequests.set(userId, requestPromise);
@@ -1280,6 +1417,23 @@ export const api = {
         inflightBackendBalanceRequests.delete(userId);
       }
     }
+  },
+
+  async getBalanceMetrics(
+    userId: string,
+    userAccountNumber?: string,
+    options?: {
+      skipFirestore?: boolean;
+      firestoreReadFn?: (
+        uid: string,
+        accountNumber?: string
+      ) => Promise<BalanceMetrics | null>;
+      fetchFn?: (endpoint: string, init?: RequestInit) => Promise<Response>;
+      getAuthHeadersFn?: (forceRefresh?: boolean) => Promise<Record<string, string>>;
+    }
+  ): Promise<BalanceMetrics | null> {
+    const detailed = await this.getBalanceMetricsDetailed(userId, userAccountNumber, options);
+    return detailed.metrics;
   },
 
   async lookupRecipient(

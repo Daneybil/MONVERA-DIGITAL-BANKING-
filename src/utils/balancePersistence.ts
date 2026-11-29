@@ -271,16 +271,30 @@ export function normalizeBalanceMetricsFromDoc(
  * Prevents an empty/zero `accounts/{uid}` snapshot from emitting $0 over a valid legacy balance or firing a $0 flicker
  * before the legacy listener finishes its initial snapshot or when client security rules deny reading legacy accounts directly.
  */
+export const RECONNECT_BACKOFF_DELAYS_MS = [15_000, 30_000, 60_000, 120_000] as const;
+
+export function getReconnectBackoffDelayMs(attemptIndex: number): number {
+  const safeIndex = Math.max(0, Math.floor(Number.isFinite(attemptIndex) ? attemptIndex : 0));
+  const clampedIndex = Math.min(safeIndex, RECONNECT_BACKOFF_DELAYS_MS.length - 1);
+  return RECONNECT_BACKOFF_DELAYS_MS[clampedIndex];
+}
+
 export function createAccountSnapshotCoordinator(params: {
   uid: string;
   legacyAccNumber?: string | null;
   userEmail?: string | null;
+  skipLegacyListener?: boolean;
   onUpdate: (metrics: BalanceMetrics) => void;
   onError?: (err: unknown) => void;
   onLegacyPermissionDenied?: () => void;
+  onNeedsBackendVerification?: () => void;
 }) {
   const cleanAcc = sanitizeAccountNumber(params.legacyAccNumber);
-  const hasLegacyPath = Boolean(cleanAcc && cleanAcc !== params.uid);
+  const skipLegacyListener = Boolean(params.skipLegacyListener);
+  const hasLegacyPath = Boolean(!skipLegacyListener && cleanAcc && cleanAcc !== params.uid);
+  const needsBackendVerifyWhenUidNotPositive = Boolean(
+    skipLegacyListener && cleanAcc && cleanAcc !== params.uid
+  );
   let lastFallbackSignature: string | null = null;
 
   const state: SnapshotCoordinatorState = {
@@ -329,13 +343,17 @@ export function createAccountSnapshotCoordinator(params: {
     }
 
     // Under customer Firestore security rules, reading accounts/{permanentAccountNumber} directly fails with permission-denied.
-    // Never interpret permission-denied as proof that no legacy balance exists, and never emit an unverified $0 UID snapshot.
-    // Request authenticated backend fallback instead and preserve cached/verified balances until resolved.
-    if (hasLegacyPath && state.legacyPermissionDenied) {
+    // Either when skipped upfront (skipLegacyListener) or when permission-denied occurred:
+    // Never emit an unverified $0 UID snapshot. Request authenticated backend verification instead.
+    if (needsBackendVerifyWhenUidNotPositive || (hasLegacyPath && state.legacyPermissionDenied)) {
       const sig = buildUidFallbackSignature();
       if (lastFallbackSignature !== sig) {
         lastFallbackSignature = sig;
-        params.onLegacyPermissionDenied?.();
+        if (params.onNeedsBackendVerification) {
+          params.onNeedsBackendVerification();
+        } else {
+          params.onLegacyPermissionDenied?.();
+        }
       }
       return;
     }
@@ -405,9 +423,10 @@ export async function resolveClientAccountBalanceRead(params: {
   userId: string;
   userAccountNumber?: string;
   userEmail?: string;
+  skipLegacyDirectRead?: boolean;
   readAccountDoc: (docId: string) => Promise<{ exists: boolean; data: Record<string, any> | null }>;
 }): Promise<BalanceMetrics | null> {
-  const { userId, userAccountNumber, userEmail, readAccountDoc } = params;
+  const { userId, userAccountNumber, userEmail, skipLegacyDirectRead, readAccountDoc } = params;
   if (!userId) return null;
 
   const uidSnap = await readAccountDoc(userId);
@@ -424,6 +443,11 @@ export async function resolveClientAccountBalanceRead(params: {
   const cleanAcc = sanitizeAccountNumber(userAccountNumber);
 
   if (cleanAcc && cleanAcc !== userId) {
+    if (skipLegacyDirectRead) {
+      // Customer sessions cannot read accounts/{permanentAccountNumber} directly under Firestore rules;
+      // defer to authenticated /api/accounts/balance without issuing a guaranteed permission-denied read.
+      return null;
+    }
     try {
       const legacySnap = await readAccountDoc(cleanAcc);
       if (legacySnap.exists) {

@@ -31,12 +31,40 @@ import {
   sanitizePushActionView,
 } from '../utils/pushNotificationPayload';
 import { UserProfile, NotificationItem } from '../types';
-import { api, BalanceMetrics, clearAdminSessionToken } from '../services/api';
 import {
+  api,
+  BalanceMetrics,
+  type BalanceSyncErrorCategory,
+  clearAdminSessionToken,
+} from '../services/api';
+import {
+  getReconnectBackoffDelayMs,
   hasAnyPositiveBalance,
   readCachedUserBalances,
   writeCachedUserBalances,
 } from '../utils/balancePersistence';
+
+export function resolveForegroundPushRefreshPlan(params: {
+  userId?: string | null;
+  hasActiveNotificationsListener: boolean;
+  isBalanceCached: boolean;
+  hasBalanceMetrics: boolean;
+  balanceOwnerUid?: string | null;
+}): { shouldRefreshNotifications: boolean; shouldRefreshBalance: boolean } {
+  const uid = params.userId || null;
+  if (!uid) {
+    return { shouldRefreshNotifications: false, shouldRefreshBalance: false };
+  }
+  const hasLiveBalanceForUser =
+    !params.isBalanceCached &&
+    params.hasBalanceMetrics &&
+    params.balanceOwnerUid === uid;
+
+  return {
+    shouldRefreshNotifications: !params.hasActiveNotificationsListener,
+    shouldRefreshBalance: !hasLiveBalanceForUser,
+  };
+}
 
 export type { MultiFactorResolver, MultiFactorInfo, TotpSecret };
 
@@ -275,11 +303,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const balanceOwnerUidRef = React.useRef<string | null>(null);
   const isBalanceCachedRef = React.useRef<boolean>(isBalanceCached);
   isBalanceCachedRef.current = isBalanceCached;
+  const balanceVerifiedLiveRef = React.useRef<boolean>(false);
   const lastLiveBalanceConfirmedRef = React.useRef<{ uid: string; at: number } | null>(null);
+  const lastBalanceErrorCategoryRef = React.useRef<BalanceSyncErrorCategory>('OK');
+  const hasActiveNotifsListenerRef = React.useRef<string | null>(null);
 
   const applyLiveBalanceMetrics = useCallback((uid: string, metrics: BalanceMetrics) => {
     balanceOwnerUidRef.current = uid;
+    balanceVerifiedLiveRef.current = true;
     lastLiveBalanceConfirmedRef.current = { uid, at: Date.now() };
+    lastBalanceErrorCategoryRef.current = 'OK';
     const syncedAt = new Date().toISOString();
     setBalanceMetrics(metrics);
     setIsBalanceCached(false);
@@ -288,30 +321,50 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     writeCachedUserBalances(uid, metrics, undefined, syncedAt);
   }, []);
 
-  const hydrateCachedBalanceIfNeeded = useCallback((uid: string, errorMessage?: string | null) => {
-    if (!uid) return;
-    const cachedEntry = readCachedUserBalances(uid);
-    if (!balanceMetricsRef.current || balanceOwnerUidRef.current !== uid) {
-      if (cachedEntry) {
-        balanceOwnerUidRef.current = uid;
-        setBalanceMetrics(cachedEntry.metrics);
-        setIsBalanceCached(true);
-        if (cachedEntry.cachedAt) {
-          setBalanceLastSyncedAt(cachedEntry.cachedAt);
-        }
-      } else if (balanceOwnerUidRef.current !== uid) {
-        balanceOwnerUidRef.current = null;
-        setBalanceMetrics(null);
-        setIsBalanceCached(false);
+  const hydrateCachedBalanceIfNeeded = useCallback(
+    (uid: string, errorMessage?: string | null, category?: BalanceSyncErrorCategory) => {
+      if (!uid) return;
+      if (category) {
+        lastBalanceErrorCategoryRef.current = category;
       }
-    } else if (errorMessage) {
-      setIsBalanceCached(true);
-    }
 
-    if (errorMessage !== undefined) {
-      setBalanceSyncError(errorMessage);
-    }
-  }, []);
+      // Preserve an already-verified live balance in the active session against transient errors;
+      // never flip a verified live balance into "Cached — reconnecting" on transient listener/poll hiccups.
+      if (
+        balanceOwnerUidRef.current === uid &&
+        balanceMetricsRef.current !== null &&
+        !isBalanceCachedRef.current &&
+        balanceVerifiedLiveRef.current
+      ) {
+        return;
+      }
+
+      const cachedEntry = readCachedUserBalances(uid);
+      if (!balanceMetricsRef.current || balanceOwnerUidRef.current !== uid) {
+        if (cachedEntry) {
+          balanceOwnerUidRef.current = uid;
+          balanceVerifiedLiveRef.current = false;
+          setBalanceMetrics(cachedEntry.metrics);
+          setIsBalanceCached(true);
+          if (cachedEntry.cachedAt) {
+            setBalanceLastSyncedAt(cachedEntry.cachedAt);
+          }
+        } else if (balanceOwnerUidRef.current !== uid) {
+          balanceOwnerUidRef.current = null;
+          balanceVerifiedLiveRef.current = false;
+          setBalanceMetrics(null);
+          setIsBalanceCached(false);
+        }
+      } else if (errorMessage && !balanceVerifiedLiveRef.current) {
+        setIsBalanceCached(true);
+      }
+
+      if (errorMessage !== undefined) {
+        setBalanceSyncError(errorMessage);
+      }
+    },
+    []
+  );
 
   const resolveLiveOrCachedBalance = useCallback(
     async (
@@ -336,23 +389,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
 
-      // Never treat a zero/empty client UID record as authoritative live data without
-      // authenticated backend confirmation, since customer rules block direct legacy client reads.
-      const backendMetrics = await api
-        .getBalanceMetrics(uid, accountNumber, { skipFirestore: true })
-        .catch(() => null);
+      // Consult authenticated backend to distinguish genuine $0 balances, owned legacy balances,
+      // missing ledger documents (404 ACCOUNT_NOT_FOUND), and temporary outages cleanly.
+      const backendResult = await api.getBalanceMetricsDetailed(uid, accountNumber, {
+        skipFirestore: true,
+      });
 
       if (!isStillMounted()) return;
 
-      if (backendMetrics) {
-        applyLiveBalanceMetrics(uid, backendMetrics);
+      if (backendResult.ok && backendResult.metrics) {
+        applyLiveBalanceMetrics(uid, backendResult.metrics);
         return;
       }
 
       hydrateCachedBalanceIfNeeded(
         uid,
-        options?.errorMessage ||
-          'Temporarily unable to verify live ledger balance — displaying cached balance while reconnecting.'
+        backendResult.message ||
+          options?.errorMessage ||
+          'Temporarily unable to verify live ledger balance — displaying cached balance while reconnecting.',
+        backendResult.category
       );
     },
     [applyLiveBalanceMetrics, hydrateCachedBalanceIfNeeded]
@@ -677,26 +732,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           return;
         }
         api
-          .getBalanceMetrics(
+          .getBalanceMetricsDetailed(
             effectiveUid,
             currentUserRef.current?.permanentAccountNumber,
             { skipFirestore: true }
           )
-          .then((backendMetrics) => {
-            if (backendMetrics) {
-              applyLiveBalanceMetrics(effectiveUid, backendMetrics);
+          .then((backendResult) => {
+            if (backendResult.ok && backendResult.metrics) {
+              applyLiveBalanceMetrics(effectiveUid, backendResult.metrics);
               setLastUpdateTimestamp(Date.now());
             } else {
               hydrateCachedBalanceIfNeeded(
                 effectiveUid,
-                'Temporarily unable to verify live ledger balance — displaying cached balance while reconnecting.'
+                backendResult.message ||
+                  'Temporarily unable to verify live ledger balance — displaying cached balance while reconnecting.',
+                backendResult.category
               );
             }
           })
           .catch(() => {
             hydrateCachedBalanceIfNeeded(
               effectiveUid,
-              'Temporarily unable to verify live ledger balance — displaying cached balance while reconnecting.'
+              'Temporarily unable to verify live ledger balance — displaying cached balance while reconnecting.',
+              'NETWORK_FAILURE'
             );
           });
       }
@@ -787,6 +845,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     // 4. Real-time Firestore notification listener: keeps the User Dashboard notification bell updated immediately
     const targetNotifUid = currentUser?.id || effectiveUid;
+    hasActiveNotifsListenerRef.current = targetNotifUid;
     const unsubNotifications = firestoreSync.subscribeToNotifications(
       targetNotifUid,
       (newNotifs) => {
@@ -853,10 +912,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       triggerSessionPushSync(shouldRecheckRotatedToken);
     };
 
-    // 7. Listen to foreground push notifications while tab is open & display visible banner/toast
+    // 7. Listen to foreground push notifications while tab is open & display visible banner/toast.
+    // Avoid redundant notification/balance refreshes when live Firestore onSnapshot listeners are active.
     const unsubPush = pushNotificationService.listenToForegroundMessages((_rawPayload, normalizedPush) => {
-      refreshNotificationsRef.current();
-      refreshBalanceRef.current();
+      const plan = resolveForegroundPushRefreshPlan({
+        userId: targetNotifUid,
+        hasActiveNotificationsListener: hasActiveNotifsListenerRef.current === targetNotifUid,
+        isBalanceCached: isBalanceCachedRef.current,
+        hasBalanceMetrics: balanceMetricsRef.current !== null,
+        balanceOwnerUid: balanceOwnerUidRef.current,
+      });
+      if (plan.shouldRefreshNotifications) {
+        refreshNotificationsRef.current();
+      }
+      if (plan.shouldRefreshBalance) {
+        refreshBalanceRef.current();
+      }
       if (normalizedPush) {
         setForegroundPushNotifications((prev) => {
           if (prev.some((item) => item.dedupeKey === normalizedPush.dedupeKey)) {
@@ -1007,6 +1078,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     return () => {
       isSessionPushActive = false;
+      if (hasActiveNotifsListenerRef.current === targetNotifUid) {
+        hasActiveNotifsListenerRef.current = null;
+      }
       unsubBalance();
       unsubProfile();
       unsubLoans();
@@ -1025,17 +1099,74 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       window.removeEventListener('online', handleOnlineRecovery);
       document.removeEventListener('visibilitychange', handlePushRetryTrigger);
     };
-  }, [currentUser?.id, currentUser?.permanentAccountNumber, currentUser?.email, applyLiveBalanceMetrics, hydrateCachedBalanceIfNeeded]);
+  }, [currentUser?.id, applyLiveBalanceMetrics, hydrateCachedBalanceIfNeeded]);
 
-  // Automatic background reconnect when displaying a cached balance due to temporary DB failure
+  // Bounded exponential backoff reconnect (15s -> 30s -> 60s -> 120s max) while showing cached balance
   useEffect(() => {
-    if (!currentUser?.id || !isBalanceCached) return;
-    const retryInterval = setInterval(() => {
-      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        refreshBalanceRef.current();
+    const activeUid = currentUser?.id;
+    if (!activeUid || !isBalanceCached) return;
+
+    let cancelled = false;
+    let attemptIndex = 0;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    let waitingForVisible = false;
+
+    const clearPendingTimer = () => {
+      if (timeoutHandle !== null) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = null;
       }
-    }, 15000);
-    return () => clearInterval(retryInterval);
+    };
+
+    const scheduleNextRetry = () => {
+      if (cancelled || !isBalanceCachedRef.current) return;
+      if (
+        lastBalanceErrorCategoryRef.current === 'AUTH_FAILURE' ||
+        lastBalanceErrorCategoryRef.current === 'PERMISSION_FAILURE'
+      ) {
+        return;
+      }
+      clearPendingTimer();
+      const delayMs = getReconnectBackoffDelayMs(attemptIndex);
+      timeoutHandle = setTimeout(async () => {
+        if (cancelled || !isBalanceCachedRef.current) return;
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+          waitingForVisible = true;
+          return;
+        }
+        waitingForVisible = false;
+        if (!inflightBalancePromiseRef.current) {
+          try {
+            await refreshBalanceRef.current();
+          } catch {}
+        }
+        if (cancelled || !isBalanceCachedRef.current) return;
+        attemptIndex += 1;
+        scheduleNextRetry();
+      }, delayMs);
+    };
+
+    const handleVisibilityResume = () => {
+      if (cancelled || !isBalanceCachedRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible' && waitingForVisible) {
+        waitingForVisible = false;
+        scheduleNextRetry();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityResume);
+    }
+
+    scheduleNextRetry();
+
+    return () => {
+      cancelled = true;
+      clearPendingTimer();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityResume);
+      }
+    };
   }, [currentUser?.id, isBalanceCached]);
 
   const getPersistedAvatar = (userId: string, defaultAvatar?: string) => {
@@ -1226,20 +1357,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               twoFactorEnabled: isMfaEnrolled || userProfile.twoFactorEnabled,
             };
 
-            let fsMetrics = initialFsMetrics;
-            const isZeroOrMissing = !fsMetrics || !hasAnyPositiveBalance(fsMetrics);
-            if (isZeroOrMissing && resolvedUser.permanentAccountNumber && resolvedUser.permanentAccountNumber !== '0000000000') {
-              fsMetrics = await firestoreSync
-                .getAccountBalances(resolvedUser.id, resolvedUser.permanentAccountNumber, resolvedUser.email)
-                .catch(() => null);
-            }
-
             if (isMounted) {
               await resolveLiveOrCachedBalance(
                 resolvedUser.id,
                 resolvedUser.permanentAccountNumber,
                 resolvedUser.email,
-                fsMetrics,
+                initialFsMetrics,
                 {
                   checkMounted: () => isMounted,
                   errorMessage: 'Temporarily unable to retrieve live ledger balance — displaying cached balance if available.',
@@ -1296,8 +1419,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         checkedReversalsUidRef.current = null;
         syncedPushUidRef.current = null;
         inFlightPushSyncUidRef.current = null;
+        hasActiveNotifsListenerRef.current = null;
         balanceOwnerUidRef.current = null;
+        balanceVerifiedLiveRef.current = false;
         lastLiveBalanceConfirmedRef.current = null;
+        lastBalanceErrorCategoryRef.current = 'OK';
         if (isMounted) {
           setCurrentUser(null);
           setBalanceMetrics(null);
@@ -1444,23 +1570,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       // 2. Resolve authoritative account balances: never accept zero-valued client UID record as authoritative
       // without verifying legacy/backend via /api/accounts/balance
-      let finalMetricsToSet = initialFsMetrics;
-      const isZeroOrMissing = !finalMetricsToSet || !hasAnyPositiveBalance(finalMetricsToSet);
-
-      if (isZeroOrMissing && finalUser.permanentAccountNumber && finalUser.permanentAccountNumber !== '0000000000') {
-        const legacyMetrics = await firestoreSync
-          .getAccountBalances(uid, finalUser.permanentAccountNumber, finalUser.email)
-          .catch(() => null);
-        if (legacyMetrics && hasAnyPositiveBalance(legacyMetrics)) {
-          finalMetricsToSet = legacyMetrics;
-        }
-      }
-
       await resolveLiveOrCachedBalance(
         uid,
         finalUser.permanentAccountNumber,
         finalUser.email,
-        finalMetricsToSet,
+        initialFsMetrics,
         {
           errorMessage: 'Temporarily unable to retrieve live ledger balance — displaying cached balance if available.',
         }

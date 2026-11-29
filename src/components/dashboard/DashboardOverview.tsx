@@ -280,7 +280,9 @@ export const DashboardOverview: React.FC = () => {
     const handleBalanceUpdated = (e: any) => {
       const detail = e?.detail;
       if (!detail || !currentEffectiveUid || !detail.userId || detail.userId === currentEffectiveUid) {
-        refreshBalanceRef.current();
+        if (!detail?.balanceMetrics) {
+          refreshBalanceRef.current();
+        }
         loadTx();
       }
     };
@@ -295,7 +297,7 @@ export const DashboardOverview: React.FC = () => {
         window.removeEventListener('monvera_balance_updated', handleBalanceUpdated);
       }
     };
-  }, [currentUser?.id, currentUser?.permanentAccountNumber]);
+  }, [currentUser?.id]);
 
   // Refresh recent transactions only when authoritative balances actually change (never on ordinary notifications)
   useEffect(() => {

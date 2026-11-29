@@ -144,6 +144,28 @@ function isC2CTransactionData(txData: Record<string, any> | undefined): boolean 
   return true;
 }
 
+const PERMANENT_SKIP_SAFE_AGE_MS = 120_000;
+const MAX_C2C_TX_CACHE_ENTRIES = 1000;
+const C2C_TX_EXISTS_TTL_MS = 30 * 60 * 1000;
+const C2C_TX_MISSING_TTL_MS = 60 * 1000;
+
+const PERMANENT_SKIP_REASONS = new Set<string>([
+  'MISSING_OR_INVALID_CREATED_AT',
+  'HISTORICAL_BEFORE_CUTOFF',
+  'USER_NOT_ALLOWLISTED',
+  'INCOMPLETE_C2C_PARTICIPANTS',
+  'OUTBOX_USER_NOT_TX_PARTICIPANT',
+  'C2C_PAIR_NOT_BOTH_ALLOWLISTED',
+]);
+
+interface CachedC2CTxMetadata {
+  exists: boolean;
+  isC2C: boolean;
+  senderUid: string;
+  recipientUid: string;
+  cachedAtMs: number;
+}
+
 export class NotificationOutboxWorker {
   private readonly deps: NotificationOutboxWorkerDependencies;
   private readonly instanceWorkerId: string;
@@ -154,7 +176,11 @@ export class NotificationOutboxWorker {
 
   private retryableCursorDoc: any = null;
   private expiredCursorDoc: any = null;
+  private retryableSkipFloorDoc: any = null;
+  private expiredSkipFloorDoc: any = null;
   private loadedConfigScopeHash: string | null = null;
+  private lastPersistedCheckpointKey: string | null = null;
+  private readonly c2cTxCache = new Map<string, CachedC2CTxMetadata>();
 
   constructor(deps: NotificationOutboxWorkerDependencies = {}) {
     this.deps = deps;
@@ -211,6 +237,27 @@ export class NotificationOutboxWorker {
    * Rejects the entire pair if either party is unapproved or unverifiable.
    * Does not log or copy account numbers or sensitive customer details.
    */
+  private getCachedC2CTx(txId: string, nowMs: number): CachedC2CTxMetadata | null {
+    const cached = this.c2cTxCache.get(txId);
+    if (!cached) return null;
+    const ttl = cached.exists ? C2C_TX_EXISTS_TTL_MS : C2C_TX_MISSING_TTL_MS;
+    if (nowMs - cached.cachedAtMs >= ttl) {
+      this.c2cTxCache.delete(txId);
+      return null;
+    }
+    return cached;
+  }
+
+  private setCachedC2CTx(txId: string, entry: CachedC2CTxMetadata): void {
+    if (this.c2cTxCache.size >= MAX_C2C_TX_CACHE_ENTRIES && !this.c2cTxCache.has(txId)) {
+      const oldestKey = this.c2cTxCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.c2cTxCache.delete(oldestKey);
+      }
+    }
+    this.c2cTxCache.set(txId, entry);
+  }
+
   private async checkC2CPairEligibility(
     fs: Firestore,
     record: NotificationOutboxRecord,
@@ -234,28 +281,51 @@ export class NotificationOutboxWorker {
     }
 
     try {
-      const txSnap = await fs.collection('transactions').doc(txId).get();
-      if (!txSnap.exists) {
-        // MONEY_SENT only exists for C2C transfers; MONEY_RECEIVED could be C2C too — fail closed if missing under allowlist mode
+      const nowMs = this.getNowMs();
+      let txMeta = this.getCachedC2CTx(txId, nowMs);
+
+      if (!txMeta) {
+        const txSnap = await fs.collection('transactions').doc(txId).get();
+        if (!txSnap.exists) {
+          txMeta = {
+            exists: false,
+            isC2C: false,
+            senderUid: '',
+            recipientUid: '',
+            cachedAtMs: nowMs,
+          };
+          this.setCachedC2CTx(txId, txMeta);
+          return { eligible: false, reason: 'TRANSACTION_NOT_FOUND_FOR_ALLOWLIST_CHECK' };
+        }
+
+        const txData = txSnap.data() || {};
+        txMeta = {
+          exists: true,
+          isC2C: isC2CTransactionData(txData),
+          senderUid: typeof txData.senderUserId === 'string' ? txData.senderUserId.trim() : '',
+          recipientUid: typeof txData.recipientUserId === 'string' ? txData.recipientUserId.trim() : '',
+          cachedAtMs: nowMs,
+        };
+        this.setCachedC2CTx(txId, txMeta);
+      }
+
+      if (!txMeta.exists) {
         return { eligible: false, reason: 'TRANSACTION_NOT_FOUND_FOR_ALLOWLIST_CHECK' };
       }
 
-      const txData = txSnap.data() || {};
-      if (!isC2CTransactionData(txData)) {
+      if (!txMeta.isC2C) {
         return { eligible: true };
       }
 
-      const senderUid = typeof txData.senderUserId === 'string' ? txData.senderUserId.trim() : '';
-      const recipientUid = typeof txData.recipientUserId === 'string' ? txData.recipientUserId.trim() : '';
-      if (!senderUid || !recipientUid) {
+      if (!txMeta.senderUid || !txMeta.recipientUid) {
         return { eligible: false, reason: 'INCOMPLETE_C2C_PARTICIPANTS' };
       }
 
-      if (record.userId !== senderUid && record.userId !== recipientUid) {
+      if (record.userId !== txMeta.senderUid && record.userId !== txMeta.recipientUid) {
         return { eligible: false, reason: 'OUTBOX_USER_NOT_TX_PARTICIPANT' };
       }
 
-      if (!isUidAllowlisted(senderUid, allowlist) || !isUidAllowlisted(recipientUid, allowlist)) {
+      if (!isUidAllowlisted(txMeta.senderUid, allowlist) || !isUidAllowlisted(txMeta.recipientUid, allowlist)) {
         return { eligible: false, reason: 'C2C_PAIR_NOT_BOTH_ALLOWLISTED' };
       }
 
@@ -322,9 +392,25 @@ export class NotificationOutboxWorker {
     return saved.sortValue;
   }
 
+  private buildCheckpointStateKey(
+    configScopeHash: string,
+    minCreatedAtIso: string,
+    retryableCursor: NotificationOutboxWorkerCheckpointCursor | null,
+    expiredCursor: NotificationOutboxWorkerCheckpointCursor | null
+  ): string {
+    return JSON.stringify({
+      checkpointId: this.checkpointId,
+      configScopeHash,
+      minCreatedAtIso,
+      retryableCursor: retryableCursor || null,
+      expiredCursor: expiredCursor || null,
+    });
+  }
+
   private async loadCheckpointsIfNeeded(
     fs: Firestore,
-    configScopeHash: string
+    configScopeHash: string,
+    minCreatedAtIso: string
   ): Promise<boolean> {
     if (this.loadedConfigScopeHash === configScopeHash) {
       return true;
@@ -335,10 +421,20 @@ export class NotificationOutboxWorker {
         .collection(NOTIFICATION_OUTBOX_WORKER_STATE_COLLECTION)
         .doc(this.checkpointId)
         .get();
+
+      this.retryableSkipFloorDoc = null;
+      this.expiredSkipFloorDoc = null;
+
       if (!snap.exists) {
         this.retryableCursorDoc = null;
         this.expiredCursorDoc = null;
         this.loadedConfigScopeHash = configScopeHash;
+        this.lastPersistedCheckpointKey = this.buildCheckpointStateKey(
+          configScopeHash,
+          minCreatedAtIso,
+          null,
+          null
+        );
         return true;
       }
       const data = snap.data() as NotificationOutboxWorkerCheckpointDoc | undefined;
@@ -346,6 +442,8 @@ export class NotificationOutboxWorker {
         this.retryableCursorDoc = null;
         this.expiredCursorDoc = null;
         this.loadedConfigScopeHash = configScopeHash;
+        // Stale doc has a different configScopeHash -> force a single sync write when saved
+        this.lastPersistedCheckpointKey = null;
         return true;
       }
 
@@ -368,6 +466,12 @@ export class NotificationOutboxWorker {
       this.retryableCursorDoc = resolvedRetryable;
       this.expiredCursorDoc = resolvedExpired;
       this.loadedConfigScopeHash = configScopeHash;
+      this.lastPersistedCheckpointKey = this.buildCheckpointStateKey(
+        data.configScopeHash,
+        String(data.minCreatedAtIso || ''),
+        savedRetryable,
+        savedExpired
+      );
       return true;
     } catch (err: any) {
       console.warn(
@@ -403,18 +507,33 @@ export class NotificationOutboxWorker {
       return;
     }
     try {
+      const retryableCursor = this.extractCheckpointCursor(this.retryableCursorDoc, 'nextAttemptAt');
+      const expiredCursor = this.extractCheckpointCursor(this.expiredCursorDoc, 'leaseExpiresAt');
+      const stateKey = this.buildCheckpointStateKey(
+        configScopeHash,
+        minCreatedAtIso,
+        retryableCursor,
+        expiredCursor
+      );
+
+      // Zero idle checkpoint writes when cursor positions and config scope are unchanged
+      if (this.lastPersistedCheckpointKey === stateKey) {
+        return;
+      }
+
       const payload: NotificationOutboxWorkerCheckpointDoc = {
         checkpointId: this.checkpointId,
         configScopeHash,
         minCreatedAtIso,
-        retryableCursor: this.extractCheckpointCursor(this.retryableCursorDoc, 'nextAttemptAt'),
-        expiredCursor: this.extractCheckpointCursor(this.expiredCursorDoc, 'leaseExpiresAt'),
+        retryableCursor,
+        expiredCursor,
         updatedAt: nowIso,
       };
       await fs
         .collection(NOTIFICATION_OUTBOX_WORKER_STATE_COLLECTION)
         .doc(this.checkpointId)
         .set(payload, { merge: true });
+      this.lastPersistedCheckpointKey = stateKey;
     } catch (err: any) {
       console.warn('[OutboxWorker] Failed to persist scan checkpoint:', err?.message || err);
     }
@@ -571,7 +690,7 @@ export class NotificationOutboxWorker {
 
     try {
       const configScopeHash = computeConfigScopeHash(minCreatedAtIso, allowlist);
-      const checkpointsLoaded = await this.loadCheckpointsIfNeeded(fs, configScopeHash);
+      const checkpointsLoaded = await this.loadCheckpointsIfNeeded(fs, configScopeHash, minCreatedAtIso);
       if (!checkpointsLoaded) {
         return emptySummary('CHECKPOINT_LOAD_FAILED');
       }
@@ -591,12 +710,15 @@ export class NotificationOutboxWorker {
 
       // 1. Bounded cursor scan for expired PROCESSING leases (reclaim or settle exhausted to DEAD_LETTER)
       let expiredPages = 0;
+      let canAdvanceExpiredFloor = this.expiredCursorDoc === null;
+      let nextExpiredSkipFloorDoc: any = null;
       while (expiredPages < maxPagesPerTick && processedEligible < eligibleBatchLimit) {
         if (isOutboundNotificationsDisabled()) break;
         expiredPages++;
-        const nowIso = new Date(this.getNowMs()).toISOString();
+        const nowMs = this.getNowMs();
+        const nowIso = new Date(nowMs).toISOString();
         const expiredQuery = buildExpiredProcessingOutboxQuery(fs, nowIso, pageSize, {
-          startAfterDoc: this.expiredCursorDoc,
+          startAfterDoc: this.expiredCursorDoc || this.expiredSkipFloorDoc,
         });
         const snap = await expiredQuery.get();
         if (snap.empty) {
@@ -616,6 +738,9 @@ export class NotificationOutboxWorker {
           summary.scannedExpired++;
 
           const record = docSnap.data() as NotificationOutboxRecord;
+          const sortMs = parseValidOutboxTimestampMs(record?.leaseExpiresAt);
+          const isOldEnoughForSkipFloor = sortMs !== null && sortMs <= nowMs - PERMANENT_SKIP_SAFE_AGE_MS;
+
           const baseCheck = this.validateRecordTimestampAndAllowlist(record, minCreatedAtMs, allowlist);
           if (!baseCheck.eligible) {
             if (baseCheck.reason === 'USER_NOT_ALLOWLISTED') {
@@ -623,14 +748,36 @@ export class NotificationOutboxWorker {
             } else {
               summary.skippedHistoricalOrInvalid++;
             }
+            if (
+              canAdvanceExpiredFloor &&
+              isOldEnoughForSkipFloor &&
+              baseCheck.reason &&
+              PERMANENT_SKIP_REASONS.has(baseCheck.reason)
+            ) {
+              nextExpiredSkipFloorDoc = docSnap;
+            } else {
+              canAdvanceExpiredFloor = false;
+            }
             continue;
           }
 
           const c2cCheck = await this.checkC2CPairEligibility(fs, record, allowlist);
           if (!c2cCheck.eligible) {
             summary.skippedNotAllowlisted++;
+            if (
+              canAdvanceExpiredFloor &&
+              isOldEnoughForSkipFloor &&
+              c2cCheck.reason &&
+              PERMANENT_SKIP_REASONS.has(c2cCheck.reason)
+            ) {
+              nextExpiredSkipFloorDoc = docSnap;
+            } else {
+              canAdvanceExpiredFloor = false;
+            }
             continue;
           }
+
+          canAdvanceExpiredFloor = false;
 
           const currentAttempts = Number(record.attemptCount || 0);
           const maxAttempts =
@@ -695,16 +842,22 @@ export class NotificationOutboxWorker {
         }
         this.expiredCursorDoc = lastDocInPage;
       }
+      if (nextExpiredSkipFloorDoc) {
+        this.expiredSkipFloorDoc = nextExpiredSkipFloorDoc;
+      }
 
       // 2. Bounded cursor scan for retryable (PENDING & due FAILED_RETRYABLE) outbox records
       let retryablePages = 0;
+      let canAdvanceRetryableFloor = this.retryableCursorDoc === null;
+      let nextRetryableSkipFloorDoc: any = null;
       while (retryablePages < maxPagesPerTick && processedEligible < eligibleBatchLimit) {
         if (isOutboundNotificationsDisabled()) break;
         retryablePages++;
-        const nowIso = new Date(this.getNowMs()).toISOString();
+        const nowMs = this.getNowMs();
+        const nowIso = new Date(nowMs).toISOString();
         const retryableQuery = buildRetryableOutboxQuery(fs, nowIso, pageSize, {
           minNextAttemptAtIso: minCreatedAtIso,
-          startAfterDoc: this.retryableCursorDoc,
+          startAfterDoc: this.retryableCursorDoc || this.retryableSkipFloorDoc,
         });
         const snap = await retryableQuery.get();
         if (snap.empty) {
@@ -724,6 +877,9 @@ export class NotificationOutboxWorker {
           summary.scannedRetryable++;
 
           const record = docSnap.data() as NotificationOutboxRecord;
+          const sortMs = parseValidOutboxTimestampMs(record?.nextAttemptAt);
+          const isOldEnoughForSkipFloor = sortMs !== null && sortMs <= nowMs - PERMANENT_SKIP_SAFE_AGE_MS;
+
           const baseCheck = this.validateRecordTimestampAndAllowlist(record, minCreatedAtMs, allowlist);
           if (!baseCheck.eligible) {
             if (baseCheck.reason === 'USER_NOT_ALLOWLISTED') {
@@ -731,14 +887,36 @@ export class NotificationOutboxWorker {
             } else {
               summary.skippedHistoricalOrInvalid++;
             }
+            if (
+              canAdvanceRetryableFloor &&
+              isOldEnoughForSkipFloor &&
+              baseCheck.reason &&
+              PERMANENT_SKIP_REASONS.has(baseCheck.reason)
+            ) {
+              nextRetryableSkipFloorDoc = docSnap;
+            } else {
+              canAdvanceRetryableFloor = false;
+            }
             continue;
           }
 
           const c2cCheck = await this.checkC2CPairEligibility(fs, record, allowlist);
           if (!c2cCheck.eligible) {
             summary.skippedNotAllowlisted++;
+            if (
+              canAdvanceRetryableFloor &&
+              isOldEnoughForSkipFloor &&
+              c2cCheck.reason &&
+              PERMANENT_SKIP_REASONS.has(c2cCheck.reason)
+            ) {
+              nextRetryableSkipFloorDoc = docSnap;
+            } else {
+              canAdvanceRetryableFloor = false;
+            }
             continue;
           }
+
+          canAdvanceRetryableFloor = false;
 
           const currentAttempts = Number(record.attemptCount || 0);
           const maxAttempts =
@@ -802,6 +980,9 @@ export class NotificationOutboxWorker {
           break;
         }
         this.retryableCursorDoc = lastDocInPage;
+      }
+      if (nextRetryableSkipFloorDoc) {
+        this.retryableSkipFloorDoc = nextRetryableSkipFloorDoc;
       }
 
       await this.saveCheckpoints(

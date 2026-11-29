@@ -212,6 +212,20 @@ export interface NotificationOnboardingModalProps {
   onOpenNotificationSettings?: () => void;
 }
 
+export function shouldAutoSyncOnboardingToken(params: {
+  userId?: string | null;
+  browserPermission: NotificationPermission | 'unsupported';
+  isPushSupported: boolean;
+  hasRegisteredTokenForUser: boolean;
+  alreadyAttemptedForUser: boolean;
+}): boolean {
+  if (!params.userId) return false;
+  if (params.browserPermission !== 'granted' || !params.isPushSupported) return false;
+  if (params.hasRegisteredTokenForUser) return false;
+  if (params.alreadyAttemptedForUser) return false;
+  return true;
+}
+
 export const NotificationOnboardingModal: React.FC<NotificationOnboardingModalProps> = ({
   suppress = false,
   onOpenNotificationSettings,
@@ -224,25 +238,41 @@ export const NotificationOnboardingModal: React.FC<NotificationOnboardingModalPr
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [activationSuccess, setActivationSuccess] = useState(false);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
-  const [kycOverlayPresent, setKycOverlayPresent] = useState(false);
+  const [kycOverlayPresent, setKycOverlayPresent] = useState(() =>
+    typeof document !== 'undefined' ? Boolean(document.getElementById('kyc-status-alert-backdrop')) : false
+  );
+  const attemptedAutoSyncUidRef = React.useRef<string | null>(null);
 
-  // Coordinate politely with KycStatusAlertModal so onboarding never stacks on top of an active KYC popup
+  // Coordinate politely with KycStatusAlertModal via targeted visibility events (no document.body MutationObserver)
   useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const checkKycBackdrop = () => {
-      setKycOverlayPresent(Boolean(document.getElementById('kyc-status-alert-backdrop')));
-    };
-    checkKycBackdrop();
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    setKycOverlayPresent(Boolean(document.getElementById('kyc-status-alert-backdrop')));
 
-    const observer = new MutationObserver(checkKycBackdrop);
-    observer.observe(document.body, { childList: true, subtree: true });
-    return () => observer.disconnect();
-  }, [currentUser?.id, currentUser?.kycStatus]);
+    const handleKycVisibility = (event: Event) => {
+      const detail = (event as CustomEvent)?.detail;
+      if (typeof detail?.open === 'boolean') {
+        setKycOverlayPresent(detail.open);
+      } else {
+        setKycOverlayPresent(Boolean(document.getElementById('kyc-status-alert-backdrop')));
+      }
+    };
+
+    window.addEventListener('monvera_kyc_modal_visibility', handleKycVisibility);
+    return () => window.removeEventListener('monvera_kyc_modal_visibility', handleKycVisibility);
+  }, [currentUser?.id]);
 
   const userId = currentUser?.id || null;
+  const isAdminView = currentView === 'admin';
+
+  // Reset per-user onboarding token-sync attempt tracking cleanly on logout or account switch
+  useEffect(() => {
+    if (!userId || attemptedAutoSyncUidRef.current !== userId) {
+      attemptedAutoSyncUidRef.current = null;
+    }
+  }, [userId]);
 
   useEffect(() => {
-    if (!userId || currentView === 'admin') {
+    if (!userId || isAdminView) {
       setIsOpen(false);
       return;
     }
@@ -254,13 +284,22 @@ export const NotificationOnboardingModal: React.FC<NotificationOnboardingModalPr
         getActualBrowserNotificationPermission();
 
       const isPushSupported = await pushNotificationService.checkSupport().catch(() => false);
+      if (cancelled) return;
 
-      // If browser permission is already granted, allow silent registration sync to finish first
-      if (browserPermission === 'granted' && isPushSupported) {
-        const regBefore = pushNotificationService.getRegistrationState();
-        if (!(regBefore.token && regBefore.userId === userId)) {
-          await pushNotificationService.syncTokenForUser(userId).catch(() => null);
-        }
+      // Attempt at most once per user session when browser permission is already granted and no token is recorded yet;
+      // customer view navigation (e.g. dashboard -> accounts -> cards) never re-triggers getToken / /api/push/register.
+      const regBefore = pushNotificationService.getRegistrationState();
+      if (
+        shouldAutoSyncOnboardingToken({
+          userId,
+          browserPermission,
+          isPushSupported,
+          hasRegisteredTokenForUser: Boolean(regBefore.token && regBefore.userId === userId),
+          alreadyAttemptedForUser: attemptedAutoSyncUidRef.current === userId,
+        })
+      ) {
+        attemptedAutoSyncUidRef.current = userId;
+        await pushNotificationService.syncTokenForUser(userId).catch(() => null);
       }
 
       if (cancelled) return;
@@ -294,7 +333,7 @@ export const NotificationOnboardingModal: React.FC<NotificationOnboardingModalPr
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [userId, currentView, platform, isStandalone, suppress, kycOverlayPresent, activationSuccess]);
+  }, [userId, isAdminView, platform, isStandalone, suppress, kycOverlayPresent, activationSuccess]);
 
   // Listen for external push registration updates (e.g., if user enabled push from Notification Settings)
   useEffect(() => {

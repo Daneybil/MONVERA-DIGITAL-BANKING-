@@ -1098,20 +1098,38 @@ export async function handleGetAccountBalance(
     let legacyData: Record<string, any> | null = null;
     let resolvedAccountNumber = sanitizeAccountNumber(uidData?.permanentAccountNumber);
     let verifiedEmail: string | undefined;
+    let userProfileExists = false;
 
     if (!uidExists || !hasAnyPositiveBalance(uidData)) {
       const userSnap = await fs.collection('users').doc(userId).get();
+      userProfileExists = userSnap.exists;
       const userData = userSnap.exists ? userSnap.data() : null;
 
+      const candidateAccountNumbers: string[] = [];
+      const addCandidate = (raw?: unknown) => {
+        const clean = sanitizeAccountNumber(typeof raw === 'string' ? raw : undefined);
+        if (clean && clean !== userId && !candidateAccountNumbers.includes(clean)) {
+          candidateAccountNumbers.push(clean);
+        }
+      };
+
+      if (resolvedAccountNumber) {
+        addCandidate(resolvedAccountNumber);
+      }
+
       if (userData) {
-        resolvedAccountNumber = sanitizeAccountNumber(userData.permanentAccountNumber || userData.accountNumber);
+        addCandidate(userData.permanentAccountNumber);
+        addCandidate(userData.accountNumber);
+        if (!resolvedAccountNumber) {
+          resolvedAccountNumber = sanitizeAccountNumber(userData.permanentAccountNumber || userData.accountNumber);
+        }
         if (typeof userData.email === 'string' && userData.email.trim()) {
           verifiedEmail = userData.email.trim();
         }
       }
 
-      if (resolvedAccountNumber && resolvedAccountNumber !== userId) {
-        const legacySnap = await fs.collection('accounts').doc(resolvedAccountNumber).get();
+      for (const candidateAcc of candidateAccountNumbers) {
+        const legacySnap = await fs.collection('accounts').doc(candidateAcc).get();
         if (legacySnap.exists) {
           const candidateData = legacySnap.data()!;
           const explicitlyOwnedByUid =
@@ -1122,6 +1140,8 @@ export async function handleGetAccountBalance(
           if (userSnap.exists || explicitlyOwnedByUid) {
             legacyExists = true;
             legacyData = candidateData;
+            resolvedAccountNumber = candidateAcc;
+            break;
           }
         }
       }
@@ -1158,6 +1178,7 @@ export async function handleGetAccountBalance(
       return res.status(404).json({
         error: `Authoritative account ledger not found for user ${userId}.`,
         code: 'ACCOUNT_NOT_FOUND',
+        profileExists: userProfileExists,
       });
     }
   } catch (e: any) {

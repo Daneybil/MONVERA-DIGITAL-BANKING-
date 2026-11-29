@@ -96,7 +96,25 @@ export const KycStatusAlertModal: React.FC = () => {
     }, 150);
   };
 
-  if (!isOpen || !activeType || !currentUser) return null;
+  const isOverlayVisible = Boolean(isOpen && activeType && currentUser);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    window.dispatchEvent(
+      new CustomEvent('monvera_kyc_modal_visibility', {
+        detail: { open: isOverlayVisible },
+      })
+    );
+    return () => {
+      window.dispatchEvent(
+        new CustomEvent('monvera_kyc_modal_visibility', {
+          detail: { open: false },
+        })
+      );
+    };
+  }, [isOverlayVisible]);
+
+  if (!isOverlayVisible) return null;
 
   return (
     <div
