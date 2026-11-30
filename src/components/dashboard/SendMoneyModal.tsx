@@ -18,7 +18,6 @@ import {
   Copy,
   Check,
   AtSign,
-  QrCode,
   Camera,
 } from 'lucide-react';
 import { Transaction } from '../../types';
@@ -84,7 +83,6 @@ export const SendMoneyModal: React.FC = () => {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [completedTx, setCompletedTx] = useState<Transaction | null>(null);
   const [copied, setCopied] = useState(false);
-  const [registeredContacts, setRegisteredContacts] = useState<any[]>([]);
   const lookupTimerRef = React.useRef<any>(null);
 
   useEffect(() => {
@@ -105,61 +103,6 @@ export const SendMoneyModal: React.FC = () => {
       setIsExecuting(false);
     }
   }, [activeModal]);
-
-  // Load real registered users from Firestore & Server directory for suggestions
-  useEffect(() => {
-    let isMounted = true;
-    async function loadContacts() {
-      try {
-        const [users, adminCust] = await Promise.all([
-          api.getUsers().catch(() => []),
-          isAdmin ? api.getAdminCustomers().catch(() => ({ customers: [] })) : Promise.resolve({ customers: [] }),
-        ]);
-        if (isMounted) {
-          const list: any[] = [];
-          const seen = new Set<string>();
-          const myAcc = currentUser?.permanentAccountNumber || '1000000001';
-
-          for (const u of (adminCust?.customers || [])) {
-            const acc = u.permanentAccountNumber || '';
-            if (acc && acc !== myAcc && !seen.has(acc)) {
-              seen.add(acc);
-              list.push({
-                name: `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.username || 'Customer',
-                username: u.username || (u.email ? u.email.split('@')[0] : 'user'),
-                acc,
-                tier: u.membershipTier || 'Premier',
-              });
-            }
-          }
-
-          const userArray: any[] = Array.isArray(users) ? users : ((users as any)?.users || []);
-          for (const u of userArray) {
-            const acc = u.permanentAccountNumber || '';
-            if (acc && acc !== myAcc && !seen.has(acc)) {
-              seen.add(acc);
-              list.push({
-                name: `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.username || 'Customer',
-                username: u.username || (u.email ? u.email.split('@')[0] : 'user'),
-                acc,
-                tier: u.membershipTier || 'Premier',
-              });
-            }
-          }
-
-          setRegisteredContacts(list.slice(0, 6));
-        }
-      } catch {
-        // Fallback gracefully
-      }
-    }
-    if (activeModal === 'send') {
-      loadContacts();
-    }
-    return () => {
-      isMounted = false;
-    };
-  }, [activeModal, isAdmin, currentUser?.permanentAccountNumber]);
 
   if (activeModal !== 'send' || (!currentUser && !isAdmin)) return null;
 
@@ -227,12 +170,6 @@ export const SendMoneyModal: React.FC = () => {
     lookupTimerRef.current = setTimeout(() => {
       handleLookup(trimmed);
     }, 280);
-  };
-
-  const handleSelectQuickContact = (identifier: string) => {
-    if (lookupTimerRef.current) clearTimeout(lookupTimerRef.current);
-    setRecipientInput(identifier);
-    handleLookup(identifier);
   };
 
   const handleProceedToReview = (e: React.FormEvent) => {
@@ -359,15 +296,6 @@ export const SendMoneyModal: React.FC = () => {
     }
   };
 
-  const quickContacts = (registeredContacts.length > 0
-    ? registeredContacts
-    : [
-        { name: 'Marcus Sterling', username: 'marcus', acc: '1088492015', tier: 'Business' },
-        { name: 'Sophia Chen', username: 'sophia', acc: '1093847294', tier: 'Premier' },
-        { name: 'Eleanor Vance', username: 'eleanor', acc: '1045827391', tier: 'Private Wealth' },
-      ]
-  ).filter((c) => String(c.acc || '') !== senderAccountNumber);
-
   return (
     <>
       <div
@@ -489,42 +417,6 @@ export const SendMoneyModal: React.FC = () => {
                     <Camera className="w-4 h-4 text-emerald-800" />
                     <span className="hidden sm:inline">Scan QR</span>
                   </button>
-                </div>
-
-                {/* Quick Directory Contacts */}
-                <div className="pt-1">
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-[11px] font-black text-slate-500 uppercase tracking-wider block">
-                      {isAdmin ? 'Registered Customer Accounts' : 'Quick Transfer Suggestions'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setIsQrScannerOpen(true)}
-                      className="text-[11px] font-bold text-emerald-700 hover:text-emerald-900 flex items-center gap-1 cursor-pointer"
-                    >
-                      <QrCode className="w-3.5 h-3.5" />
-                      <span>Scan QR Code</span>
-                    </button>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    {quickContacts.map((contact, idx) => {
-                      const accStr = String(contact.acc || '');
-                      const userStr = String(contact.username || 'user');
-                      return (
-                        <button
-                          key={accStr || userStr || idx}
-                          type="button"
-                          onClick={() => handleSelectQuickContact(accStr || `@${userStr}`)}
-                          className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-emerald-50 hover:border-emerald-300 border border-slate-200 text-xs font-medium text-slate-900 flex items-center gap-1.5 transition-colors cursor-pointer"
-                        >
-                          <span className="font-black text-slate-950">@{userStr}</span>
-                          <span className="text-slate-600 font-mono text-[11px]">
-                            ({accStr ? `•••• ${accStr.slice(-4)}` : (contact.name || 'Customer')})
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
                 </div>
               </div>
 
