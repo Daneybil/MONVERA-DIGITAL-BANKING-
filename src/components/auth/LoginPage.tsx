@@ -286,7 +286,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               </div>
 
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs text-slate-600 font-medium">
-                Default evaluation password: <strong className="text-slate-900 font-bold">Password123!</strong>
+                Enter your registered Monvera email address to receive a secure password reset link.
               </div>
 
               <button

@@ -58,7 +58,9 @@ export const AdminWebhooksView: React.FC<AdminWebhooksViewProps> = ({
   const fetchStatus = async () => {
     setStatusLoading(true);
     try {
-      const res = await fetch('/api/webhooks/status');
+      const { getAuthHeaders } = await import('../../services/api');
+      const headers = await getAuthHeaders();
+      const res = await fetch('/api/webhooks/status', { headers });
       if (res.ok) {
         const data = await res.json();
         setWebhookStatus(data);

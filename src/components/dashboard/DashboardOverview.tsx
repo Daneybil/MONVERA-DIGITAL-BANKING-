@@ -153,11 +153,35 @@ export function classifyOverviewTransaction(
   };
 }
 
+export function formatSafeBalanceSyncBannerMessage(params: {
+  hasDisplayableBalance: boolean;
+  isShowingCached: boolean;
+  balanceSyncError?: string | null;
+}): string {
+  if (params.isShowingCached && params.hasDisplayableBalance) {
+    return 'Cached — reconnecting: Displaying your last saved balance while reconnecting to the live Monvera ledger.';
+  }
+  const raw = typeof params.balanceSyncError === 'string' ? params.balanceSyncError.trim() : '';
+  if (raw) {
+    const looksInternal =
+      /\bat\s+\S+:\d+/i.test(raw) ||
+      /https?:\/\//i.test(raw) ||
+      /\/(?:app|src|server|node_modules)\//i.test(raw) ||
+      /stack|firebase_private_key|service_account|bearer\s+[a-z0-9._-]+/i.test(raw);
+    if (!looksInternal && raw.length <= 220) {
+      return raw;
+    }
+    return 'Unable to verify your live ledger balance right now. Please select Retry Sync to try again.';
+  }
+  return 'Retrieving authoritative ledger balances from Monvera Banking Core...';
+}
+
 export const DashboardOverview: React.FC = () => {
   const {
     currentUser,
     balanceMetrics: contextBalanceMetrics,
     isBalanceCached,
+    balanceSyncError,
     openModal,
     setCurrentView,
     refreshBalance,
@@ -453,6 +477,13 @@ export const DashboardOverview: React.FC = () => {
               '••••••••••••'
             ) : hasDisplayableBalance ? (
               `$${balanceMetrics.totalBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
+            ) : balanceSyncError ? (
+              <div className="flex items-center gap-3 py-1">
+                <ShieldAlert className="w-8 h-8 sm:w-9 sm:h-9 text-amber-400 shrink-0" />
+                <span className="text-xl sm:text-3xl font-bold font-sans text-amber-200">
+                  Ledger sync attention needed
+                </span>
+              </div>
             ) : (
               <div className="flex items-center gap-3 py-1">
                 <div className="w-8 h-8 sm:w-10 sm:h-10 border-3 border-emerald-400 border-t-transparent animate-spin rounded-full" />
@@ -466,12 +497,14 @@ export const DashboardOverview: React.FC = () => {
           {(!hasDisplayableBalance || isShowingCached) && (
             <div className="mt-3 p-3 rounded-xl bg-amber-400/10 border border-amber-400/30 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-300">
               <span className="font-semibold">
-                {isShowingCached && hasDisplayableBalance
-                  ? 'Cached — reconnecting: Displaying your last saved balance while reconnecting to the live Monvera ledger.'
-                  : 'Retrieving authoritative ledger balances from Monvera Banking Core...'}
+                {formatSafeBalanceSyncBannerMessage({
+                  hasDisplayableBalance,
+                  isShowingCached,
+                  balanceSyncError,
+                })}
               </span>
               <button
-                onClick={() => refreshBalance()}
+                onClick={() => refreshBalance({ userInitiated: true })}
                 className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-black hover:bg-amber-300 transition-colors cursor-pointer"
               >
                 Retry Sync

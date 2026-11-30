@@ -36,6 +36,7 @@ import {
   BalanceMetrics,
   type BalanceSyncErrorCategory,
   clearAdminSessionToken,
+  getAdminSessionToken,
 } from '../services/api';
 import {
   getReconnectBackoffDelayMs,
@@ -64,6 +65,319 @@ export function resolveForegroundPushRefreshPlan(params: {
     shouldRefreshNotifications: !params.hasActiveNotificationsListener,
     shouldRefreshBalance: !hasLiveBalanceForUser,
   };
+}
+
+export const MAX_ACCOUNT_NOT_FOUND_RETRIES = 3;
+
+export function getBalanceReconnectPolicy(params: {
+  uid?: string | null;
+  isBalanceCached: boolean;
+  hasBalanceMetrics: boolean;
+  balanceSyncError: string | null;
+  errorCategory: BalanceSyncErrorCategory;
+  attemptIndex: number;
+}): { shouldSchedule: boolean; delayMs: number | null; isExhaustedAccountNotFound: boolean } {
+  if (!params.uid) {
+    return { shouldSchedule: false, delayMs: null, isExhaustedAccountNotFound: false };
+  }
+  const needsReconnect =
+    params.isBalanceCached || (!params.hasBalanceMetrics && params.balanceSyncError !== null);
+  if (!needsReconnect) {
+    return { shouldSchedule: false, delayMs: null, isExhaustedAccountNotFound: false };
+  }
+  if (params.errorCategory === 'AUTH_FAILURE' || params.errorCategory === 'PERMISSION_FAILURE') {
+    return { shouldSchedule: false, delayMs: null, isExhaustedAccountNotFound: false };
+  }
+  if (params.errorCategory === 'ACCOUNT_NOT_FOUND' && params.attemptIndex >= MAX_ACCOUNT_NOT_FOUND_RETRIES) {
+    return { shouldSchedule: false, delayMs: null, isExhaustedAccountNotFound: true };
+  }
+  return {
+    shouldSchedule: true,
+    delayMs: getReconnectBackoffDelayMs(params.attemptIndex),
+    isExhaustedAccountNotFound: false,
+  };
+}
+
+export const MAX_PROVISIONING_RECOVERY_ATTEMPTS = 2;
+export const PROVISIONING_RECOVERY_COOLDOWN_MS = 10_000;
+
+export interface ProvisioningRecoveryTracker {
+  attemptsByUid: Map<string, number>;
+  lastAttemptAtByUid: Map<string, number>;
+  inflightByUid: Map<string, Promise<AccountProvisioningRecoveryOutcome>>;
+}
+
+export function createProvisioningRecoveryTracker(): ProvisioningRecoveryTracker {
+  return {
+    attemptsByUid: new Map(),
+    lastAttemptAtByUid: new Map(),
+    inflightByUid: new Map(),
+  };
+}
+
+export interface AccountProvisioningRecoveryOutcome {
+  attempted: boolean;
+  recovered: boolean;
+  skippedReason?:
+    | 'unauthenticated'
+    | 'admin_excluded'
+    | 'missing_identity'
+    | 'retry_limit_reached'
+    | 'cooldown_active'
+    | 'unmounted';
+  metrics?: BalanceMetrics;
+  user?: UserProfile;
+  error?: string;
+  errorCategory?: BalanceSyncErrorCategory;
+}
+
+export async function recoverMissingAccountProvisioning(params: {
+  uid: string;
+  hasAuthenticatedUser: boolean;
+  isAdminContext?: boolean;
+  profile?: Partial<UserProfile> | null;
+  fallbackEmail?: string | null;
+  fallbackDisplayName?: string | null;
+  fallbackAccountNumber?: string | null;
+  tracker: ProvisioningRecoveryTracker;
+  manualRetry?: boolean;
+  nowMs?: number;
+  checkMounted?: () => boolean;
+  loadProfileFn?: (uid: string) => Promise<UserProfile | null>;
+  registerFn: (payload: {
+    id?: string;
+    uid?: string;
+    firstName: string;
+    lastName: string;
+    email: string;
+    phone?: string;
+    dateOfBirth?: string;
+    country?: string;
+    maritalStatus?: string;
+    address?: string;
+    taxId?: string;
+    isBusiness?: boolean;
+    businessName?: string;
+    permanentAccountNumber?: string;
+    recovery?: boolean;
+  }) => Promise<{
+    success: boolean;
+    user?: UserProfile;
+    balanceMetrics?: BalanceMetrics;
+    error?: string;
+    code?: string;
+    isBackendUnavailable?: boolean;
+    isHtmlResponse?: boolean;
+    rawStatus?: number;
+  }>;
+}): Promise<AccountProvisioningRecoveryOutcome> {
+  const {
+    uid,
+    hasAuthenticatedUser,
+    isAdminContext,
+    profile,
+    fallbackEmail,
+    fallbackDisplayName,
+    fallbackAccountNumber,
+    tracker,
+    manualRetry = false,
+    nowMs,
+    checkMounted,
+    loadProfileFn,
+    registerFn,
+  } = params;
+
+  if (!uid || !hasAuthenticatedUser) {
+    return { attempted: false, recovered: false, skippedReason: 'unauthenticated' };
+  }
+
+  const cleanInitialAcc = String(profile?.permanentAccountNumber || fallbackAccountNumber || '').replace(/[-\s]/g, '');
+  if (
+    isAdminContext ||
+    profile?.role === 'admin' ||
+    profile?.role === 'super_admin' ||
+    cleanInitialAcc === '0000000000'
+  ) {
+    return { attempted: false, recovered: false, skippedReason: 'admin_excluded' };
+  }
+
+  const existingInflight = tracker.inflightByUid.get(uid);
+  if (existingInflight) {
+    return existingInflight;
+  }
+
+  const priorAttempts = tracker.attemptsByUid.get(uid) || 0;
+  if (!manualRetry && priorAttempts >= MAX_PROVISIONING_RECOVERY_ATTEMPTS) {
+    return {
+      attempted: false,
+      recovered: false,
+      skippedReason: 'retry_limit_reached',
+      errorCategory: 'ACCOUNT_NOT_FOUND',
+      error: 'We could not finish setting up your banking ledger automatically. Please select Retry Sync to try again.',
+    };
+  }
+
+  const now = nowMs ?? Date.now();
+  const lastAttemptAt = tracker.lastAttemptAtByUid.get(uid) || 0;
+  if (!manualRetry && lastAttemptAt > 0 && now - lastAttemptAt < PROVISIONING_RECOVERY_COOLDOWN_MS) {
+    return {
+      attempted: false,
+      recovered: false,
+      skippedReason: 'cooldown_active',
+      errorCategory: 'BACKEND_UNAVAILABLE',
+      error: 'Account provisioning retry is cooling down — please wait a moment or select Retry Sync.',
+    };
+  }
+
+  const runRecovery = (async (): Promise<AccountProvisioningRecoveryOutcome> => {
+    if (!manualRetry) {
+      tracker.attemptsByUid.set(uid, priorAttempts + 1);
+    }
+    tracker.lastAttemptAtByUid.set(uid, now);
+
+    let resolvedProfile: Partial<UserProfile> | null = profile ? { ...profile } : null;
+    if ((!resolvedProfile || !resolvedProfile.firstName || !resolvedProfile.lastName || !resolvedProfile.email) && loadProfileFn) {
+      const loaded = await loadProfileFn(uid).catch(() => null);
+      if (loaded) {
+        resolvedProfile = { ...loaded, ...(resolvedProfile || {}) };
+      }
+    }
+
+    if (checkMounted && !checkMounted()) {
+      return { attempted: false, recovered: false, skippedReason: 'unmounted' };
+    }
+
+    const resolvedAcc = String(resolvedProfile?.permanentAccountNumber || fallbackAccountNumber || '').replace(/[-\s]/g, '');
+    if (
+      resolvedProfile?.role === 'admin' ||
+      resolvedProfile?.role === 'super_admin' ||
+      resolvedAcc === '0000000000'
+    ) {
+      return { attempted: false, recovered: false, skippedReason: 'admin_excluded' };
+    }
+
+    const cleanEmail = String(resolvedProfile?.email || fallbackEmail || '').trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      return {
+        attempted: false,
+        recovered: false,
+        skippedReason: 'missing_identity',
+        errorCategory: 'ACCOUNT_NOT_FOUND',
+        error: 'Unable to verify your email address for account setup. Please sign in again.',
+      };
+    }
+
+    const displayParts = String(fallbackDisplayName || '').trim().split(/\s+/).filter(Boolean);
+    const emailPrefix = cleanEmail.split('@')[0] || 'Valued';
+    const firstName =
+      (typeof resolvedProfile?.firstName === 'string' && resolvedProfile.firstName.trim()) ||
+      displayParts[0] ||
+      emailPrefix;
+    const lastName =
+      (typeof resolvedProfile?.lastName === 'string' && resolvedProfile.lastName.trim()) ||
+      (displayParts.length > 1 ? displayParts.slice(1).join(' ') : '') ||
+      'Customer';
+
+    try {
+      const regRes = await registerFn({
+        id: uid,
+        uid,
+        firstName,
+        lastName,
+        email: cleanEmail,
+        phone: resolvedProfile?.phone,
+        country: resolvedProfile?.country,
+        dateOfBirth: resolvedProfile?.dateOfBirth,
+        maritalStatus: resolvedProfile?.maritalStatus,
+        address: resolvedProfile?.address,
+        taxId: resolvedProfile?.taxId,
+        permanentAccountNumber: resolvedProfile?.permanentAccountNumber || fallbackAccountNumber || undefined,
+        isBusiness: resolvedProfile?.role === 'business',
+        businessName: resolvedProfile?.businessName,
+        recovery: true,
+      });
+
+      if (regRes.success && regRes.balanceMetrics) {
+        tracker.attemptsByUid.delete(uid);
+        tracker.lastAttemptAtByUid.delete(uid);
+        return {
+          attempted: true,
+          recovered: true,
+          metrics: regRes.balanceMetrics,
+          user: regRes.user,
+        };
+      }
+
+      let errorCategory: BalanceSyncErrorCategory = 'BACKEND_UNAVAILABLE';
+      if (regRes.rawStatus === 401 || regRes.code === 'UNAUTHORIZED') {
+        errorCategory = 'AUTH_FAILURE';
+      } else if (
+        regRes.rawStatus === 403 ||
+        regRes.code === 'FORBIDDEN' ||
+        regRes.code === 'ADMIN_ACCOUNT_NO_LEDGER'
+      ) {
+        errorCategory = 'PERMISSION_FAILURE';
+      } else if (regRes.rawStatus === 429 || regRes.code === 'RESOURCE_EXHAUSTED') {
+        errorCategory = 'QUOTA_EXCEEDED';
+      } else if (
+        regRes.isBackendUnavailable ||
+        regRes.isHtmlResponse ||
+        (typeof regRes.rawStatus === 'number' && regRes.rawStatus >= 500)
+      ) {
+        errorCategory = 'BACKEND_UNAVAILABLE';
+      }
+
+      return {
+        attempted: true,
+        recovered: false,
+        errorCategory,
+        error:
+          regRes.error ||
+          'We could not finish setting up your banking ledger right now. Please select Retry Sync to try again.',
+      };
+    } catch {
+      return {
+        attempted: true,
+        recovered: false,
+        errorCategory: 'NETWORK_FAILURE',
+        error:
+          'Network connection interrupted while finishing your banking ledger setup. Please select Retry Sync to try again.',
+      };
+    }
+  })();
+
+  tracker.inflightByUid.set(uid, runRecovery);
+  try {
+    return await runRecovery;
+  } finally {
+    if (tracker.inflightByUid.get(uid) === runRecovery) {
+      tracker.inflightByUid.delete(uid);
+    }
+  }
+}
+
+export async function fetchAdminUsersIfAuthorized(deps: {
+  hasAuthUser: boolean;
+  hasAdminSessionToken: boolean;
+  verifyAdminSession: () => Promise<{ isAdmin: boolean }>;
+  getUsersApi: () => Promise<{ users?: UserProfile[] }>;
+  getAllUsersFirestore: () => Promise<UserProfile[]>;
+}): Promise<UserProfile[] | null> {
+  if (!deps.hasAuthUser || !deps.hasAdminSessionToken) {
+    return null;
+  }
+  const adminCheck = await deps.verifyAdminSession();
+  if (!adminCheck?.isAdmin) {
+    return null;
+  }
+  try {
+    const res = await deps.getUsersApi();
+    if (res?.users && res.users.length > 0) {
+      return res.users;
+    }
+  } catch {}
+  const fsUsers = await deps.getAllUsersFirestore();
+  return fsUsers && fsUsers.length > 0 ? fsUsers : null;
 }
 
 export type { MultiFactorResolver, MultiFactorInfo, TotpSecret };
@@ -163,7 +477,7 @@ interface AuthContextType {
     username?: string;
   }) => Promise<{ success: boolean; error?: string }>;
   refreshProfile: () => Promise<void>;
-  refreshBalance: () => Promise<void>;
+  refreshBalance: (options?: { userInitiated?: boolean }) => Promise<void>;
   refreshNotifications: () => Promise<void>;
   markAllNotificationsAsRead: () => Promise<void>;
   markNotificationAsRead: (notificationId: string) => Promise<void>;
@@ -287,6 +601,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [balanceMetrics, setBalanceMetrics] = useState<BalanceMetrics | null>(null);
   const [isBalanceCached, setIsBalanceCached] = useState<boolean>(false);
   const [balanceSyncError, setBalanceSyncError] = useState<string | null>(null);
+  const [balanceSyncErrorCategory, setBalanceSyncErrorCategory] = useState<BalanceSyncErrorCategory>('OK');
   const [balanceLastSyncedAt, setBalanceLastSyncedAt] = useState<string | null>(null);
   const [availableUsers, setAvailableUsers] = useState<UserProfile[]>([]);
   const [currentView, setCurrentViewState] = useState<AppView>(() => {
@@ -303,13 +618,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const balanceOwnerUidRef = React.useRef<string | null>(null);
   const isBalanceCachedRef = React.useRef<boolean>(isBalanceCached);
   isBalanceCachedRef.current = isBalanceCached;
+  const balanceSyncErrorRef = React.useRef<string | null>(balanceSyncError);
+  balanceSyncErrorRef.current = balanceSyncError;
   const balanceVerifiedLiveRef = React.useRef<boolean>(false);
   const lastLiveBalanceConfirmedRef = React.useRef<{ uid: string; at: number } | null>(null);
   const lastBalanceErrorCategoryRef = React.useRef<BalanceSyncErrorCategory>('OK');
   const hasActiveNotifsListenerRef = React.useRef<string | null>(null);
+  const provisioningRecoveryTrackerRef = React.useRef<ProvisioningRecoveryTracker>(
+    createProvisioningRecoveryTracker()
+  );
 
   const applyLiveBalanceMetrics = useCallback((uid: string, metrics: BalanceMetrics) => {
     balanceOwnerUidRef.current = uid;
+    balanceMetricsRef.current = metrics;
+    isBalanceCachedRef.current = false;
+    balanceSyncErrorRef.current = null;
     balanceVerifiedLiveRef.current = true;
     lastLiveBalanceConfirmedRef.current = { uid, at: Date.now() };
     lastBalanceErrorCategoryRef.current = 'OK';
@@ -317,6 +640,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setBalanceMetrics(metrics);
     setIsBalanceCached(false);
     setBalanceSyncError(null);
+    setBalanceSyncErrorCategory('OK');
     setBalanceLastSyncedAt(syncedAt);
     writeCachedUserBalances(uid, metrics, undefined, syncedAt);
   }, []);
@@ -326,6 +650,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!uid) return;
       if (category) {
         lastBalanceErrorCategoryRef.current = category;
+        setBalanceSyncErrorCategory(category);
       }
 
       // Preserve an already-verified live balance in the active session against transient errors;
@@ -343,6 +668,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!balanceMetricsRef.current || balanceOwnerUidRef.current !== uid) {
         if (cachedEntry) {
           balanceOwnerUidRef.current = uid;
+          balanceMetricsRef.current = cachedEntry.metrics;
+          isBalanceCachedRef.current = true;
           balanceVerifiedLiveRef.current = false;
           setBalanceMetrics(cachedEntry.metrics);
           setIsBalanceCached(true);
@@ -351,15 +678,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
         } else if (balanceOwnerUidRef.current !== uid) {
           balanceOwnerUidRef.current = null;
+          balanceMetricsRef.current = null;
+          isBalanceCachedRef.current = false;
           balanceVerifiedLiveRef.current = false;
           setBalanceMetrics(null);
           setIsBalanceCached(false);
         }
       } else if (errorMessage && !balanceVerifiedLiveRef.current) {
+        isBalanceCachedRef.current = true;
         setIsBalanceCached(true);
       }
 
       if (errorMessage !== undefined) {
+        balanceSyncErrorRef.current = errorMessage;
         setBalanceSyncError(errorMessage);
       }
     },
@@ -372,7 +703,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       accountNumber?: string,
       email?: string,
       preFetchedFsMetrics?: BalanceMetrics | null,
-      options?: { checkMounted?: () => boolean; errorMessage?: string }
+      options?: {
+        checkMounted?: () => boolean;
+        errorMessage?: string;
+        profileHint?: Partial<UserProfile> | null;
+        isAdminContext?: boolean;
+        manualRetry?: boolean;
+        onUserProvisioned?: (user: UserProfile) => void;
+      }
     ) => {
       const isStillMounted = () => (options?.checkMounted ? options.checkMounted() : true);
       if (!uid || !isStillMounted()) return;
@@ -400,6 +738,73 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (backendResult.ok && backendResult.metrics) {
         applyLiveBalanceMetrics(uid, backendResult.metrics);
         return;
+      }
+
+      const activeProfile =
+        options?.profileHint || (currentUserRef.current?.id === uid ? currentUserRef.current : null);
+      const cleanAcc = String(activeProfile?.permanentAccountNumber || accountNumber || '').replace(/[-\s]/g, '');
+      const isAdminSession =
+        Boolean(options?.isAdminContext) ||
+        checkIsAdminPath() ||
+        activeProfile?.role === 'admin' ||
+        activeProfile?.role === 'super_admin' ||
+        cleanAcc === '0000000000';
+
+      if (
+        backendResult.category === 'ACCOUNT_NOT_FOUND' &&
+        !isAdminSession &&
+        auth?.currentUser?.uid === uid
+      ) {
+        const recoveryOutcome = await recoverMissingAccountProvisioning({
+          uid,
+          hasAuthenticatedUser: Boolean(auth?.currentUser && auth.currentUser.uid === uid),
+          isAdminContext: isAdminSession,
+          profile: activeProfile,
+          fallbackEmail: email || auth?.currentUser?.email || null,
+          fallbackDisplayName: auth?.currentUser?.displayName || null,
+          fallbackAccountNumber: accountNumber || null,
+          tracker: provisioningRecoveryTrackerRef.current,
+          manualRetry: Boolean(options?.manualRetry),
+          checkMounted: options?.checkMounted,
+          loadProfileFn: (targetUid) => firestoreSync.getUserProfile(targetUid),
+          registerFn: (payload) => api.register(payload),
+        });
+
+        if (!isStillMounted()) return;
+
+        if (recoveryOutcome.recovered && recoveryOutcome.metrics) {
+          applyLiveBalanceMetrics(uid, recoveryOutcome.metrics);
+          if (recoveryOutcome.user) {
+            if (options?.onUserProvisioned) {
+              options.onUserProvisioned(recoveryOutcome.user);
+            } else {
+              setCurrentUser((prev) => {
+                if (!prev || prev.id !== uid) return prev;
+                const merged = { ...prev, ...recoveryOutcome.user, id: uid };
+                return merged;
+              });
+            }
+          }
+          return;
+        }
+
+        if (recoveryOutcome.skippedReason === 'cooldown_active' && balanceSyncErrorRef.current) {
+          hydrateCachedBalanceIfNeeded(
+            uid,
+            balanceSyncErrorRef.current,
+            recoveryOutcome.errorCategory || lastBalanceErrorCategoryRef.current
+          );
+          return;
+        }
+
+        if (recoveryOutcome.error) {
+          hydrateCachedBalanceIfNeeded(
+            uid,
+            recoveryOutcome.error,
+            recoveryOutcome.errorCategory || 'BACKEND_UNAVAILABLE'
+          );
+          return;
+        }
       }
 
       hydrateCachedBalanceIfNeeded(
@@ -455,25 +860,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const fetchUsers = useCallback(async () => {
     try {
-      const res = await api.getUsers();
-      if (res.users && res.users.length > 0) {
-        setAvailableUsers(res.users);
-      } else if (auth?.currentUser) {
-        const fsUsers = await firestoreSync.getAllUsers();
-        if (fsUsers && fsUsers.length > 0) {
-          setAvailableUsers(fsUsers);
-        }
+      const authorizedUsers = await fetchAdminUsersIfAuthorized({
+        hasAuthUser: Boolean(auth?.currentUser),
+        hasAdminSessionToken: Boolean(getAdminSessionToken()),
+        verifyAdminSession: () => api.verifyAdminSession(),
+        getUsersApi: () => api.getUsers(),
+        getAllUsersFirestore: () => firestoreSync.getAllUsers(),
+      });
+      if (authorizedUsers && authorizedUsers.length > 0) {
+        setAvailableUsers(authorizedUsers);
       }
     } catch (err) {
       console.error('Error fetching users:', err);
-      if (auth?.currentUser) {
-        try {
-          const fsUsers = await firestoreSync.getAllUsers();
-          if (fsUsers && fsUsers.length > 0) {
-            setAvailableUsers(fsUsers);
-          }
-        } catch {}
-      }
     }
   }, []);
 
@@ -549,12 +947,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [setCurrentView]
   );
 
-  const refreshBalance = useCallback(async () => {
+  const refreshBalance = useCallback(async (options?: { userInitiated?: boolean }) => {
     const activeUser = currentUserRef.current;
     const effectiveUid = auth.currentUser?.uid || activeUser?.id;
     if (!effectiveUid) return;
 
-    if (inflightBalancePromiseRef.current) {
+    if (inflightBalancePromiseRef.current && !options?.userInitiated) {
       return inflightBalancePromiseRef.current;
     }
 
@@ -566,6 +964,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           activeUser?.email,
           undefined,
           {
+            manualRetry: Boolean(options?.userInitiated),
             errorMessage: 'Temporarily unable to refresh live balance — displaying cached balance while reconnecting.',
           }
         );
@@ -728,7 +1127,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ) {
           return;
         }
-        if (inflightBalancePromiseRef.current) {
+        if (inflightBalancePromiseRef.current || provisioningRecoveryTrackerRef.current.inflightByUid.has(effectiveUid)) {
           return;
         }
         api
@@ -742,6 +1141,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               applyLiveBalanceMetrics(effectiveUid, backendResult.metrics);
               setLastUpdateTimestamp(Date.now());
             } else {
+              const lastRecoveryAt = provisioningRecoveryTrackerRef.current.lastAttemptAtByUid.get(effectiveUid) || 0;
+              if (
+                backendResult.category === 'ACCOUNT_NOT_FOUND' &&
+                lastRecoveryAt > 0 &&
+                Date.now() - lastRecoveryAt < PROVISIONING_RECOVERY_COOLDOWN_MS &&
+                balanceSyncErrorRef.current
+              ) {
+                return;
+              }
               hydrateCachedBalanceIfNeeded(
                 effectiveUid,
                 backendResult.message ||
@@ -1064,6 +1472,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const handleOnlineRecovery = () => {
       handlePushRetryTrigger();
+      if (
+        lastBalanceErrorCategoryRef.current === 'AUTH_FAILURE' ||
+        lastBalanceErrorCategoryRef.current === 'PERMISSION_FAILURE'
+      ) {
+        return;
+      }
       if (isBalanceCachedRef.current || !balanceMetricsRef.current) {
         refreshBalanceRef.current();
       }
@@ -1101,10 +1515,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [currentUser?.id, applyLiveBalanceMetrics, hydrateCachedBalanceIfNeeded]);
 
-  // Bounded exponential backoff reconnect (15s -> 30s -> 60s -> 120s max) while showing cached balance
+  // Bounded exponential backoff reconnect (15s -> 30s -> 60s -> 120s max) for cached balances and cache-less sync failures
+  const hasCachelessSyncFailure = balanceMetrics === null && balanceSyncError !== null;
+  const isTerminalSyncCategory =
+    balanceSyncErrorCategory === 'AUTH_FAILURE' || balanceSyncErrorCategory === 'PERMISSION_FAILURE';
+
   useEffect(() => {
     const activeUid = currentUser?.id;
-    if (!activeUid || !isBalanceCached) return;
+    const initialPolicy = getBalanceReconnectPolicy({
+      uid: activeUid,
+      isBalanceCached,
+      hasBalanceMetrics: balanceMetrics !== null,
+      balanceSyncError,
+      errorCategory: lastBalanceErrorCategoryRef.current,
+      attemptIndex: 0,
+    });
+    if (!activeUid || !initialPolicy.shouldSchedule) return;
 
     let cancelled = false;
     let attemptIndex = 0;
@@ -1119,17 +1545,43 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     const scheduleNextRetry = () => {
-      if (cancelled || !isBalanceCachedRef.current) return;
+      if (cancelled) return;
       if (
         lastBalanceErrorCategoryRef.current === 'AUTH_FAILURE' ||
         lastBalanceErrorCategoryRef.current === 'PERMISSION_FAILURE'
       ) {
         return;
       }
+      const policy = getBalanceReconnectPolicy({
+        uid: activeUid,
+        isBalanceCached: isBalanceCachedRef.current,
+        hasBalanceMetrics: balanceMetricsRef.current !== null,
+        balanceSyncError: balanceSyncErrorRef.current,
+        errorCategory: lastBalanceErrorCategoryRef.current,
+        attemptIndex,
+      });
+      if (!policy.shouldSchedule || policy.delayMs === null) {
+        if (policy.isExhaustedAccountNotFound) {
+          const exhaustedMsg =
+            'Your account ledger could not be located yet. Please select Retry Sync or contact Monvera Support.';
+          balanceSyncErrorRef.current = exhaustedMsg;
+          setBalanceSyncError(exhaustedMsg);
+        }
+        return;
+      }
       clearPendingTimer();
       const delayMs = getReconnectBackoffDelayMs(attemptIndex);
       timeoutHandle = setTimeout(async () => {
-        if (cancelled || !isBalanceCachedRef.current) return;
+        if (cancelled) return;
+        const preRunPolicy = getBalanceReconnectPolicy({
+          uid: activeUid,
+          isBalanceCached: isBalanceCachedRef.current,
+          hasBalanceMetrics: balanceMetricsRef.current !== null,
+          balanceSyncError: balanceSyncErrorRef.current,
+          errorCategory: lastBalanceErrorCategoryRef.current,
+          attemptIndex,
+        });
+        if (!preRunPolicy.shouldSchedule) return;
         if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
           waitingForVisible = true;
           return;
@@ -1140,14 +1592,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             await refreshBalanceRef.current();
           } catch {}
         }
-        if (cancelled || !isBalanceCachedRef.current) return;
+        if (cancelled) return;
         attemptIndex += 1;
         scheduleNextRetry();
       }, delayMs);
     };
 
     const handleVisibilityResume = () => {
-      if (cancelled || !isBalanceCachedRef.current) return;
+      if (cancelled) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'visible' && waitingForVisible) {
         waitingForVisible = false;
         scheduleNextRetry();
@@ -1167,7 +1619,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         document.removeEventListener('visibilitychange', handleVisibilityResume);
       }
     };
-  }, [currentUser?.id, isBalanceCached]);
+  }, [currentUser?.id, isBalanceCached, hasCachelessSyncFailure, isTerminalSyncCategory]);
 
   const getPersistedAvatar = (userId: string, defaultAvatar?: string) => {
     try {
@@ -1348,7 +1800,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               }
             }
 
-            const resolvedUser: UserProfile = {
+            let resolvedUser: UserProfile = {
               ...userProfile,
               id: firebaseUser.uid,
               role: resolvedRole,
@@ -1365,6 +1817,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 initialFsMetrics,
                 {
                   checkMounted: () => isMounted,
+                  profileHint: resolvedUser,
+                  isAdminContext:
+                    isAdminContext || resolvedRole === 'admin' || resolvedRole === 'super_admin',
+                  onUserProvisioned: (provisionedUser) => {
+                    resolvedUser = {
+                      ...resolvedUser,
+                      ...provisionedUser,
+                      id: firebaseUser.uid,
+                    };
+                  },
                   errorMessage: 'Temporarily unable to retrieve live ledger balance — displaying cached balance if available.',
                 }
               );
@@ -1420,7 +1882,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         syncedPushUidRef.current = null;
         inFlightPushSyncUidRef.current = null;
         hasActiveNotifsListenerRef.current = null;
+        provisioningRecoveryTrackerRef.current.attemptsByUid.clear();
+        provisioningRecoveryTrackerRef.current.lastAttemptAtByUid.clear();
+        provisioningRecoveryTrackerRef.current.inflightByUid.clear();
         balanceOwnerUidRef.current = null;
+        balanceMetricsRef.current = null;
+        isBalanceCachedRef.current = false;
+        balanceSyncErrorRef.current = null;
         balanceVerifiedLiveRef.current = false;
         lastLiveBalanceConfirmedRef.current = null;
         lastBalanceErrorCategoryRef.current = 'OK';
@@ -1429,6 +1897,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setBalanceMetrics(null);
           setIsBalanceCached(false);
           setBalanceSyncError(null);
+          setBalanceSyncErrorCategory('OK');
           setBalanceLastSyncedAt(null);
           setNotifications([]);
           setForegroundPushNotifications([]);
@@ -1560,7 +2029,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
 
-      const finalUser: UserProfile = {
+      let finalUser: UserProfile = {
         ...userProfile,
         id: uid,
         role: resolvedRole,
@@ -1576,6 +2045,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         finalUser.email,
         initialFsMetrics,
         {
+          profileHint: finalUser,
+          isAdminContext:
+            isUserAdmin ||
+            Boolean(options?.isAdminLoginFlow) ||
+            checkIsAdminPath() ||
+            resolvedRole === 'admin' ||
+            resolvedRole === 'super_admin',
+          onUserProvisioned: (provisionedUser) => {
+            finalUser = {
+              ...finalUser,
+              ...provisionedUser,
+              id: uid,
+            };
+          },
           errorMessage: 'Temporarily unable to retrieve live ledger balance — displaying cached balance if available.',
         }
       );
@@ -1845,7 +2328,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return {
           success: false,
           errorCode: 'INVALID_INPUT',
-          error: 'Please enter a valid email address (e.g. admin@monvera.com).',
+          error: 'Please enter a valid administrator email address.',
         };
       }
       if (!cleanPassword) {
@@ -2168,6 +2651,9 @@ const unenrollTotpMfa = async (): Promise<{
     isHydratingSessionRef.current = null;
     syncedPushUidRef.current = null;
     inFlightPushSyncUidRef.current = null;
+    provisioningRecoveryTrackerRef.current.attemptsByUid.clear();
+    provisioningRecoveryTrackerRef.current.lastAttemptAtByUid.clear();
+    provisioningRecoveryTrackerRef.current.inflightByUid.clear();
     try {
       await pushNotificationService.unregisterCurrentDeviceToken();
     } catch {
@@ -2213,6 +2699,7 @@ const unenrollTotpMfa = async (): Promise<{
     username?: string;
   }): Promise<{ success: boolean; error?: string }> => {
     setIsLoading(true);
+    let activeHydrationGuard: string | null = null;
     try {
       const cleanEmail = data.email.trim().toLowerCase();
       const cleanPassword = data.password || '';
@@ -2227,73 +2714,112 @@ const unenrollTotpMfa = async (): Promise<{
         return { success: false, error: 'First name and last name are required.' };
       }
 
-      // Step 1: Create Account in Firebase Authentication using Email/Password
-      console.log(`[Firebase Auth] Creating user account for ${cleanEmail}...`);
-      const userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, cleanPassword);
-      const firebaseUser = userCredential.user;
-      const uid = firebaseUser.uid;
-      console.log(`[Firebase Auth] Successfully created Firebase Auth user. UID: ${uid}`);
+      // Guard before createUserWithEmailAndPassword so onAuthStateChanged does not race ahead prematurely
+      activeHydrationGuard = '__pending_login__';
+      isHydratingSessionRef.current = activeHydrationGuard;
 
-      // Dispatch Firebase email verification link to customer
-      try {
-        await sendEmailVerification(firebaseUser);
-        console.log(`[Firebase Auth] Email verification sent to: ${cleanEmail}`);
-      } catch (emailErr) {
-        console.warn('[Firebase Auth] sendEmailVerification note:', emailErr);
+      // Resume safely if the same Firebase Auth user is already signed in from an interrupted registration
+      const reusableSignedInUser =
+        !currentUser &&
+        auth?.currentUser &&
+        auth.currentUser.email?.toLowerCase().trim() === cleanEmail
+          ? auth.currentUser
+          : null;
+
+      let firebaseUser: FirebaseUser;
+      let uid: string;
+      let existingProfile: UserProfile | null = null;
+
+      if (reusableSignedInUser) {
+        firebaseUser = reusableSignedInUser;
+        uid = firebaseUser.uid;
+        activeHydrationGuard = uid;
+        isHydratingSessionRef.current = activeHydrationGuard;
+        console.log(`[Firebase Auth] Resuming interrupted registration provisioning for signed-in UID: ${uid}`);
+        existingProfile = await firestoreSync.getUserProfile(uid).catch(() => null);
+      } else {
+        // Step 1: Create Account in Firebase Authentication using Email/Password
+        console.log(`[Firebase Auth] Creating user account for ${cleanEmail}...`);
+        const userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, cleanPassword);
+        firebaseUser = userCredential.user;
+        uid = firebaseUser.uid;
+        activeHydrationGuard = uid;
+        isHydratingSessionRef.current = activeHydrationGuard;
+        console.log(`[Firebase Auth] Successfully created Firebase Auth user. UID: ${uid}`);
+
+        // Dispatch Firebase email verification link to customer
+        try {
+          await sendEmailVerification(firebaseUser);
+          console.log(`[Firebase Auth] Email verification sent to: ${cleanEmail}`);
+        } catch (emailErr) {
+          console.warn('[Firebase Auth] sendEmailVerification note:', emailErr);
+        }
       }
 
-      // Step 2: Generate Unique 10-digit Permanent Account Number (starts with 10)
-      const permanentAccountNumber = `10${Math.floor(10000000 + Math.random() * 90000000)}`;
+      // Step 2: Preserve existing permanentAccountNumber if already stored, or generate Unique 10-digit one
+      const permanentAccountNumber =
+        existingProfile?.permanentAccountNumber || `10${Math.floor(10000000 + Math.random() * 90000000)}`;
 
       // Step 3: Prepare complete Customer Profile for Firestore
-      const userDocData: UserProfile & Record<string, any> = {
-        uid: uid,
-        id: uid,
-        fullName: data.fullName || `${data.firstName.trim()} ${data.lastName.trim()}`,
-        firstName: data.firstName.trim(),
-        lastName: data.lastName.trim(),
-        email: cleanEmail,
-        phone: data.phone?.trim() || '+1 (555) 000-0000',
-        country: data.country || 'United States',
-        dateOfBirth: data.dateOfBirth || '1995-01-01',
-        age: data.age || '',
-        maritalStatus: data.maritalStatus || 'Single',
-        address: data.address?.trim() || '',
-        permanentAccountNumber,
-        username:
-          (data.username || `${data.firstName.toLowerCase()}${data.lastName.toLowerCase().charAt(0)}`).replace(
-            /[^a-z0-9_]/g,
-            ''
-          ) || `user_${uid.slice(0, 6)}`,
-        role: data.isBusiness ? 'business' : 'customer',
-        status: 'active',
-        kycStatus: 'unverified',
-        emailVerified: false,
-        membershipTier: data.isBusiness ? 'Business Platinum' : 'Premier',
-        twoFactorEnabled: false,
-        businessName: data.isBusiness ? data.businessName || `${data.firstName}'s Enterprise` : '',
-        taxId: data.taxId || '',
-        avatarUrl: `https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80`,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        dailyTransactionLimit: 1000000,
-      };
+      const userDocData: UserProfile & Record<string, any> = existingProfile
+        ? {
+            ...existingProfile,
+            uid,
+            id: uid,
+            email: existingProfile.email || cleanEmail,
+            permanentAccountNumber,
+            updatedAt: new Date().toISOString(),
+          }
+        : {
+            uid: uid,
+            id: uid,
+            fullName: data.fullName || `${data.firstName.trim()} ${data.lastName.trim()}`,
+            firstName: data.firstName.trim(),
+            lastName: data.lastName.trim(),
+            email: cleanEmail,
+            phone: data.phone?.trim() || '+1 (555) 000-0000',
+            country: data.country || 'United States',
+            dateOfBirth: data.dateOfBirth || '1995-01-01',
+            age: data.age || '',
+            maritalStatus: data.maritalStatus || 'Single',
+            address: data.address?.trim() || '',
+            permanentAccountNumber,
+            username:
+              (data.username || `${data.firstName.toLowerCase()}${data.lastName.toLowerCase().charAt(0)}`).replace(
+                /[^a-z0-9_]/g,
+                ''
+              ) || `user_${uid.slice(0, 6)}`,
+            role: data.isBusiness ? 'business' : 'customer',
+            status: 'active',
+            kycStatus: 'unverified',
+            emailVerified: false,
+            membershipTier: data.isBusiness ? 'Business Platinum' : 'Premier',
+            twoFactorEnabled: false,
+            businessName: data.isBusiness ? data.businessName || `${data.firstName}'s Enterprise` : '',
+            taxId: data.taxId || '',
+            avatarUrl: `https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80`,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            dailyTransactionLimit: 1000000,
+          };
 
-      // Step 4: Save Customer Profile Document to Firestore under users/{uid}
-      console.log(`[Firestore] Saving customer profile to users/${uid}...`);
-      const saveResult = await firestoreSync.saveUserProfile(uid, userDocData);
+      // Step 4: Save Customer Profile Document to Firestore under users/{uid} (if not already present)
+      if (!existingProfile) {
+        console.log(`[Firestore] Saving customer profile to users/${uid}...`);
+        const saveResult = await firestoreSync.saveUserProfile(uid, userDocData);
 
-      if (!saveResult.success) {
-        console.error(`[Firestore] Failed to write profile document for UID: ${uid}:`, saveResult.error);
-        return {
-          success: false,
-          error: saveResult.error || 'Failed to record customer profile in Firestore database. Please try again.',
-        };
+        if (!saveResult.success) {
+          console.error(`[Firestore] Failed to write profile document for UID: ${uid}:`, saveResult.error);
+          return {
+            success: false,
+            error: saveResult.error || 'Failed to record customer profile in Firestore database. Please try again.',
+          };
+        }
+
+        console.log(`[Firestore] Document users/${uid} created successfully in Firestore.`);
       }
 
-      console.log(`[Firestore] Document users/${uid} created successfully in Firestore.`);
-
-      // Step 5: Initialize banking ledger and server state for this customer
+      // Step 5: Initialize authoritative banking ledger and server state for this customer
       const serverRes = await api.register({
         uid,
         id: uid,
@@ -2309,19 +2835,48 @@ const unenrollTotpMfa = async (): Promise<{
         permanentAccountNumber,
         isBusiness: data.isBusiness,
         businessName: userDocData.businessName,
-        password: cleanPassword,
+        ...(reusableSignedInUser ? { recovery: true } : {}),
       });
 
-      const finalUser = serverRes.user || userDocData;
-      const finalMetrics = serverRes.balanceMetrics || (await api.getBalanceMetrics(uid));
+      if (!serverRes.success) {
+        console.error(`[Auth] Authoritative account provisioning failed for UID ${uid}:`, serverRes.error);
+        return {
+          success: false,
+          error:
+            serverRes.error ||
+            'Your profile was created, but your banking ledger could not be provisioned right now. Please try again.',
+        };
+      }
+
+      const finalUser: UserProfile = {
+        ...(serverRes.user || userDocData),
+        id: uid,
+        emailVerified: Boolean(firebaseUser.emailVerified || serverRes.user?.emailVerified),
+      };
+
+      if (
+        serverRes.balanceMetrics &&
+        Array.isArray(serverRes.balanceMetrics.accounts) &&
+        serverRes.balanceMetrics.accounts.length > 0
+      ) {
+        applyLiveBalanceMetrics(uid, serverRes.balanceMetrics);
+      } else {
+        await resolveLiveOrCachedBalance(uid, finalUser.permanentAccountNumber, finalUser.email, null, {
+          errorMessage: 'Temporarily unable to verify live ledger balance — please retry sync.',
+        });
+      }
 
       setCurrentUser(finalUser);
       cacheUserInDirectory(finalUser);
-      if (finalMetrics) {
-        applyLiveBalanceMetrics(uid, finalMetrics);
-      }
-      await fetchUsers();
-      await refreshNotifications();
+
+      api
+        .getNotifications(uid, finalUser.permanentAccountNumber, finalUser.email)
+        .then((notifRes) => {
+          if (notifRes?.notifications) {
+            setNotifications(notifRes.notifications);
+          }
+        })
+        .catch(() => {});
 
       setCurrentView('dashboard');
       setActiveModal(null);
@@ -2331,6 +2886,9 @@ const unenrollTotpMfa = async (): Promise<{
       const friendlyMsg = getFirebaseErrorMessage(err);
       return { success: false, error: friendlyMsg };
     } finally {
+      if (activeHydrationGuard && isHydratingSessionRef.current === activeHydrationGuard) {
+        isHydratingSessionRef.current = null;
+      }
       setIsLoading(false);
     }
   };
@@ -2471,11 +3029,13 @@ const unenrollTotpMfa = async (): Promise<{
       await sendPasswordResetEmail(auth, targetEmail);
       console.log(`[Firebase Auth] Password reset email dispatched to ${targetEmail}`);
 
-      // 2. Also register with server notification ledger
-      try {
-        await api.resetPassword({ emailOrAccount: targetEmail });
-      } catch (backendErr) {
-        console.warn('[Backend reset log note]:', backendErr);
+      // 2. Also register with server notification ledger when signed in
+      if (auth?.currentUser) {
+        try {
+          await api.resetPassword({ emailOrAccount: targetEmail });
+        } catch (backendErr) {
+          console.warn('[Backend reset log note]:', backendErr);
+        }
       }
 
       return {

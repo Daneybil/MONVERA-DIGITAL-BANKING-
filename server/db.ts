@@ -1713,8 +1713,8 @@ export class MonveraDatabase {
       return { success: false, error: 'New password must be at least 8 characters long.' };
     }
 
-    const storedPassword = this.userPasswords.get(params.userId) || 'Password123!';
-    if (params.currentPassword && params.currentPassword !== storedPassword) {
+    const storedPassword = this.userPasswords.get(params.userId);
+    if (storedPassword && params.currentPassword !== storedPassword) {
       return { success: false, error: 'Current password does not match our records.' };
     }
 

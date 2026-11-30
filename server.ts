@@ -102,7 +102,9 @@ app.use(
     verify: (req: any, _res, buf) => {
       if (
         (req.originalUrl && req.originalUrl.startsWith('/api/stripe/webhook')) ||
-        (req.url && req.url.startsWith('/api/stripe/webhook'))
+        (req.url && req.url.startsWith('/api/stripe/webhook')) ||
+        (req.originalUrl && req.originalUrl.startsWith('/api/webhooks/incoming')) ||
+        (req.url && req.url.startsWith('/api/webhooks/incoming'))
       ) {
         req.rawBody = buf;
       }
@@ -131,7 +133,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
 });
 
 // --- AUTHENTICATION & USERS ---
-app.get('/api/auth/users', (req: Request, res: Response) => {
+export function handleGetAuthUsers(_req: AuthenticatedRequest, res: Response) {
   const userList = Array.from(db.users.values()).map((u) => ({
     id: u.id,
     firstName: u.firstName,
@@ -143,15 +145,46 @@ app.get('/api/auth/users', (req: Request, res: Response) => {
     avatarUrl: u.avatarUrl,
     businessName: u.businessName,
   }));
-  res.json({ users: userList });
-});
+  return res.json({ users: userList });
+}
 
-app.get('/api/auth/me', async (req: Request, res: Response) => {
-  const userId = (req.query.userId as string) || 'usr_eleanor';
+app.get('/api/auth/users', requireAdminAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleGetAuthUsers(req, res)
+);
+
+export interface AuthMeHandlerDeps {
+  firestore?: typeof adminFirestore;
+  isAdminFn?: typeof isCallerAdministrator;
+}
+
+export async function handleGetAuthMe(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: AuthMeHandlerDeps
+) {
+  const callerUid = req.auth?.uid;
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
+  }
+
+  const requestedUserId = (req.query.userId as string | undefined)?.trim();
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin =
+    requestedUserId && requestedUserId !== callerUid
+      ? await isAdminCheck(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
+      : false;
+
+  if (requestedUserId && requestedUserId !== callerUid && !isCallerAdmin) {
+    return res.status(403).json({ error: 'FORBIDDEN: You can only access your own account profile.' });
+  }
+
+  const userId = isCallerAdmin && requestedUserId ? requestedUserId : callerUid;
+  const fs = deps?.firestore || adminFirestore;
+
   let user = db.users.get(userId);
   if (!user) {
     try {
-      const uSnap = await adminFirestore.collection('users').doc(userId).get();
+      const uSnap = await fs.collection('users').doc(userId).get();
       if (uSnap.exists) {
         user = { ...uSnap.data(), id: userId } as any;
       }
@@ -163,7 +196,7 @@ app.get('/api/auth/me', async (req: Request, res: Response) => {
 
   let balanceMetrics: any = null;
   try {
-    const accSnap = await adminFirestore.collection('accounts').doc(userId).get();
+    const accSnap = await fs.collection('accounts').doc(userId).get();
     if (accSnap.exists) {
       const ad = accSnap.data()!;
       const chk = Number(ad.checkingBalance ?? 0);
@@ -190,332 +223,577 @@ app.get('/api/auth/me', async (req: Request, res: Response) => {
     }
   }
 
-  res.json({ user, balanceMetrics });
-});
+  return res.json({ user, balanceMetrics });
+}
 
-app.post('/api/auth/login', (req: Request, res: Response) => {
-  const { identifier, password } = req.body;
-  if (!identifier) {
-    return res.status(400).json({ error: 'Please enter your email or Monvera Account Number.' });
+app.get('/api/auth/me', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleGetAuthMe(req, res)
+);
+
+export function handleLegacyAuthLogin(_req: Request, res: Response) {
+  return res.status(410).json({
+    success: false,
+    errorCode: 'LEGACY_LOGIN_DISABLED',
+    error: 'Direct passwordless login is disabled. Please sign in with Firebase Authentication.',
+  });
+}
+
+app.post('/api/auth/login', (req: Request, res: Response) => handleLegacyAuthLogin(req, res));
+
+export async function handleAuthRegister(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: AccountBalanceHandlerDeps
+) {
+  const callerUid = req.auth?.uid;
+  if (!callerUid) {
+    return res.status(401).json({
+      success: false,
+      code: 'UNAUTHORIZED',
+      error: 'Authentication required to provision your banking account.',
+    });
   }
 
-  // Find user by email or account number
-  const user = Array.from(db.users.values()).find(
-    (u) =>
-      u.email.toLowerCase() === identifier.trim().toLowerCase() ||
-      u.permanentAccountNumber === identifier.trim().replace(/[-\s]/g, '')
-  );
-
-  if (!user) {
-    return res.status(401).json({ error: 'No Monvera account found with those credentials.' });
-  }
-
-  const balanceMetrics = db.getUserBalanceMetrics(user.id);
-  res.json({ success: true, user, balanceMetrics });
-});
-
-app.post('/api/auth/register', async (req: Request, res: Response) => {
-  const { id, uid, firstName, lastName, email, phone, dateOfBirth, country, isBusiness, businessName, username, maritalStatus, address, permanentAccountNumber: requestedAccNum } = req.body;
-
-  if (!firstName || !lastName || !email) {
-    return res.status(400).json({ error: 'First name, last name, and valid email are required.' });
-  }
-
-  const userId = uid || id || `usr_${Date.now().toString(36)}`;
-
-  // If user already exists by ID, sync non-sensitive fields and return existing user
-  if (db.users.has(userId)) {
-    const existingUser = db.users.get(userId)!;
-    // Allow updating legal name before verification
-    if (existingUser.kycStatus !== 'verified') {
-      if (firstName) existingUser.firstName = firstName.trim();
-      if (lastName) existingUser.lastName = lastName.trim();
-      existingUser.kycFirstName = existingUser.firstName;
-      existingUser.kycLastName = existingUser.lastName;
-      existingUser.kycFullName = `${existingUser.firstName} ${existingUser.lastName}`;
-    }
-    // Prevent unverified payload from downgrading verified or pending user
-    if (req.body.kycStatus && req.body.kycStatus !== 'unverified') {
-      existingUser.kycStatus = req.body.kycStatus;
-    }
-    if (req.body.kycDocumentType) existingUser.kycDocumentType = req.body.kycDocumentType;
-    if (req.body.kycDocumentNumber) existingUser.kycDocumentNumber = req.body.kycDocumentNumber;
-    if (req.body.kycVerifiedAt) existingUser.kycVerifiedAt = req.body.kycVerifiedAt;
-    const balanceMetrics = db.getUserBalanceMetrics(existingUser.id);
-    return res.json({ success: true, user: existingUser, balanceMetrics });
-  }
-
-  // Check if email already registered under another ID
-  const existingByEmail = Array.from(db.users.values()).find((u) => u.email.toLowerCase() === email.trim().toLowerCase());
-  if (existingByEmail && existingByEmail.id !== userId) {
-    // If it was another user ID, update ID to Firebase UID
-    db.users.delete(existingByEmail.id);
-    existingByEmail.id = userId;
-    if (existingByEmail.kycStatus !== 'verified') {
-      if (firstName) existingByEmail.firstName = firstName.trim();
-      if (lastName) existingByEmail.lastName = lastName.trim();
-      existingByEmail.kycFirstName = existingByEmail.firstName;
-      existingByEmail.kycLastName = existingByEmail.lastName;
-      existingByEmail.kycFullName = `${existingByEmail.firstName} ${existingByEmail.lastName}`;
-    }
-    if (req.body.kycStatus && req.body.kycStatus !== 'unverified') {
-      existingByEmail.kycStatus = req.body.kycStatus;
-    }
-    if (req.body.kycDocumentType) existingByEmail.kycDocumentType = req.body.kycDocumentType;
-    if (req.body.kycDocumentNumber) existingByEmail.kycDocumentNumber = req.body.kycDocumentNumber;
-    if (req.body.kycVerifiedAt) existingByEmail.kycVerifiedAt = req.body.kycVerifiedAt;
-    db.users.set(userId, existingByEmail);
-    const balanceMetrics = db.getUserBalanceMetrics(userId);
-    return res.json({ success: true, user: existingByEmail, balanceMetrics });
-  }
-
-  // Generate unique username if not provided
-  let generatedUsername = (username || `${firstName}${lastName.charAt(0)}`).toLowerCase().replace(/[^a-z0-9_]/g, '');
-  if (!generatedUsername) generatedUsername = `user${Math.floor(1000 + Math.random() * 9000)}`;
-  
-  let finalUsername = generatedUsername;
-  let counter = 1;
-  while (Array.from(db.users.values()).some((u) => u.id !== userId && u.username.toLowerCase() === finalUsername.toLowerCase())) {
-    finalUsername = `${generatedUsername}${counter}`;
-    counter++;
-  }
-
-  // Generate unique 10-digit permanent Monvera Account Number (starts with 10)
-  let permanentAccountNumber = requestedAccNum || '';
-  if (!permanentAccountNumber) {
-    do {
-      permanentAccountNumber = `10${Math.floor(10000000 + Math.random() * 90000000)}`;
-    } while (Array.from(db.users.values()).some((u) => u.id !== userId && u.permanentAccountNumber === permanentAccountNumber));
-  }
-
-  const newUser: UserProfile = {
-    id: userId,
-    username: finalUsername,
-    firstName: firstName.trim(),
-    lastName: lastName.trim(),
-    email: email.trim().toLowerCase(),
-    phone: phone || '+1 (555) 000-0000',
-    permanentAccountNumber,
+  const body = (req.body || {}) as Record<string, any>;
+  const {
+    id,
+    uid,
+    firstName,
+    lastName,
+    email,
+    phone,
     dateOfBirth,
-    country: country || 'United States',
-    maritalStatus: maritalStatus || req.body.maritalStatus,
-    taxId: req.body.taxId,
-    avatarUrl: `https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80`,
-    status: 'active',
-    role: isBusiness ? 'business' : 'customer',
-    membershipTier: isBusiness ? 'Business Platinum' : 'Premier',
-    twoFactorEnabled: false,
-    createdAt: new Date().toISOString(),
-    businessName: isBusiness ? businessName || `${firstName}'s Enterprise` : undefined,
-    kycStatus: 'unverified',
-    dailyTransactionLimit: 1000000,
-  };
+    country,
+    isBusiness,
+    businessName,
+    username,
+    maritalStatus,
+    address,
+    permanentAccountNumber: requestedAccNum,
+  } = body;
 
-  db.users.set(userId, newUser);
-  if (req.body.password) {
-    db.userPasswords.set(userId, req.body.password);
-  } else {
-    db.userPasswords.set(userId, 'Password123!');
+  const requestedUid =
+    (typeof uid === 'string' && uid.trim()) || (typeof id === 'string' && id.trim()) || '';
+  if (requestedUid && requestedUid !== callerUid) {
+    return res.status(403).json({
+      success: false,
+      code: 'FORBIDDEN',
+      error: 'FORBIDDEN: Registration provisioning must match the authenticated user.',
+    });
   }
 
-  // Initialize checking, savings, investment accounts
-  const chkId = `acc_chk_${userId}`;
-  const savId = `acc_sav_${userId}`;
-  const invId = `acc_inv_${userId}`;
+  const userId = callerUid;
+  const isRecoveryAttempt = body.recovery === true;
+  const cleanFirstName = typeof firstName === 'string' ? firstName.trim() : '';
+  const cleanLastName = typeof lastName === 'string' ? lastName.trim() : '';
+  const rawEmail = typeof email === 'string' ? email : req.auth?.email || '';
+  const cleanEmail = rawEmail.trim().toLowerCase();
 
-  db.accounts.set(chkId, {
-    id: chkId,
-    userId,
-    type: 'CHECKING',
-    accountNumber: permanentAccountNumber,
-    routingNumber: '021000021',
-    currency: 'USD',
-    balance: 0,
-    availableBalance: 0,
-    investedBalance: 0,
-    pendingBalance: 0,
-    interestRateAPY: 1.25,
-    status: 'ACTIVE',
-    nickname: 'Monvera Premier Checking',
-  });
+  if (!cleanEmail || !cleanEmail.includes('@') || (!isRecoveryAttempt && (!cleanFirstName || !cleanLastName))) {
+    return res.status(400).json({
+      success: false,
+      code: 'VALIDATION_ERROR',
+      error: 'First name, last name, and valid email are required.',
+    });
+  }
 
-  db.accounts.set(savId, {
-    id: savId,
-    userId,
-    type: 'SAVINGS',
-    accountNumber: `${permanentAccountNumber.slice(0, 7)}991`,
-    routingNumber: '021000021',
-    currency: 'USD',
-    balance: 0,
-    availableBalance: 0,
-    investedBalance: 0,
-    pendingBalance: 0,
-    interestRateAPY: 4.85,
-    status: 'ACTIVE',
-    nickname: 'Monvera High-Yield Treasury',
-  });
+  if (req.auth?.email && req.auth.email.trim().toLowerCase() !== cleanEmail) {
+    return res.status(403).json({
+      success: false,
+      code: 'FORBIDDEN',
+      error: 'FORBIDDEN: Registration email must match the authenticated Firebase user.',
+    });
+  }
 
-  db.accounts.set(invId, {
-    id: invId,
-    userId,
-    type: 'INVESTMENT',
-    accountNumber: `${permanentAccountNumber.slice(0, 7)}882`,
-    routingNumber: '021000021',
-    currency: 'USD',
-    balance: 0,
-    availableBalance: 0,
-    investedBalance: 0,
-    pendingBalance: 0,
-    interestRateAPY: 8.4,
-    status: 'ACTIVE',
-    nickname: 'Monvera Capital Portfolio',
-  });
+  if (isRecoveryAttempt) {
+    const adminSessionToken =
+      (req.headers?.['x-admin-session'] as string | undefined) || req.auth?.adminSessionToken;
+    const isAdminFn = deps?.isAdminFn || isCallerAdministrator;
+    const isCallerAdmin = await isAdminFn(callerUid, req.auth?.email, req.auth, adminSessionToken);
+    if (isCallerAdmin) {
+      return res.status(403).json({
+        success: false,
+        code: 'ADMIN_ACCOUNT_NO_LEDGER',
+        error: 'Administrator sessions do not use customer ledger provisioning.',
+      });
+    }
+  }
 
-  // Legitimate base account initialization in Firestore with zero balance
+  const adminConfigured = deps?.firestore
+    ? true
+    : (deps?.isFirebaseAdminConfiguredFn || isFirebaseAdminConfigured)();
+
+  if (!adminConfigured) {
+    return res.status(503).json({
+      success: false,
+      code: 'FIRESTORE_NOT_CONFIGURED',
+      error: 'Account provisioning is temporarily unavailable: Firebase Admin credentials are not configured on backend.',
+    });
+  }
+
+  const fs = deps?.firestore || adminFirestore;
+  const nowIso = new Date().toISOString();
+
   try {
-    const accRef = adminFirestore.collection('accounts').doc(userId);
-    const existingAcc = await accRef.get();
-    if (!existingAcc.exists) {
-      const nowIso = new Date().toISOString();
-      await accRef.set({
-        userId,
-        checkingBalance: 0,
-        savingsBalance: 0,
-        investedBalance: 0,
-        accruedEarnings: 0,
-        totalBalance: 0,
-        availableBalance: 0,
-        pendingBalance: 0,
-        loanBalance: 0,
-        permanentAccountNumber,
-        accounts: [
-          {
-            id: chkId,
-            userId,
-            type: 'CHECKING',
-            accountNumber: permanentAccountNumber,
-            routingNumber: '021000021',
-            currency: 'USD',
-            balance: 0,
-            availableBalance: 0,
-            investedBalance: 0,
-            pendingBalance: 0,
-            interestRateAPY: 1.25,
-            status: 'ACTIVE',
-            nickname: 'Monvera Premier Checking',
-          },
-          {
-            id: savId,
-            userId,
-            type: 'SAVINGS',
-            accountNumber: `${permanentAccountNumber.slice(0, 7)}991`,
-            routingNumber: '021000021',
-            currency: 'USD',
-            balance: 0,
-            availableBalance: 0,
-            investedBalance: 0,
-            pendingBalance: 0,
-            interestRateAPY: 4.85,
-            status: 'ACTIVE',
-            nickname: 'Monvera High-Yield Treasury',
-          },
-        ],
-        createdAt: nowIso,
-        updatedAt: nowIso,
+    const userRef = fs.collection('users').doc(userId);
+    const accRef = fs.collection('accounts').doc(userId);
+    const [existingUserSnap, existingAccSnap] = await Promise.all([userRef.get(), accRef.get()]);
+
+    const existingUserData = existingUserSnap.exists ? (existingUserSnap.data() as Record<string, any>) : null;
+    const existingAccData = existingAccSnap.exists ? (existingAccSnap.data() as Record<string, any>) : null;
+    const memUser = db.users.get(userId);
+
+    if (
+      isRecoveryAttempt &&
+      (existingUserData?.role === 'admin' || existingUserData?.role === 'super_admin')
+    ) {
+      return res.status(403).json({
+        success: false,
+        code: 'ADMIN_ACCOUNT_NO_LEDGER',
+        error: 'Administrator accounts cannot be provisioned as customer accounts.',
       });
     }
 
-    // Persist new user profile to Firestore users collection
-    await adminFirestore.collection('users').doc(userId).set({
-      ...newUser,
-      usernameLower: newUser.username.toLowerCase(),
-      updatedAt: new Date().toISOString(),
-    }, { merge: true });
-  } catch (fsErr) {
-    console.warn('[Register] Firestore initial accounts/user initialization note:', fsErr);
-  }
+    const effectiveFirstName =
+      cleanFirstName ||
+      (typeof existingUserData?.firstName === 'string' ? existingUserData.firstName.trim() : '');
+    const effectiveLastName =
+      cleanLastName ||
+      (typeof existingUserData?.lastName === 'string' ? existingUserData.lastName.trim() : '');
+    if (!effectiveFirstName || !effectiveLastName) {
+      return res.status(400).json({
+        success: false,
+        code: 'VALIDATION_ERROR',
+        error: 'First name, last name, and valid email are required.',
+      });
+    }
 
-  // Welcome notification
-  db.notifications.push({
-    id: `notif_welcome_${userId}`,
-    userId,
-    title: 'Welcome to MONVERA',
-    message: `Your permanent Monvera Account Number is ${permanentAccountNumber}. Your accounts are active and ready.`,
-    type: 'SYSTEM',
-    severity: 'success',
-    read: false,
-    createdAt: new Date().toISOString(),
+    // Resolve or preserve permanentAccountNumber without overwriting an existing assigned number
+    let permanentAccountNumber =
+      sanitizeAccountNumber(existingAccData?.permanentAccountNumber) ||
+      sanitizeAccountNumber(existingUserData?.permanentAccountNumber) ||
+      sanitizeAccountNumber(memUser?.permanentAccountNumber) ||
+      sanitizeAccountNumber(typeof requestedAccNum === 'string' ? requestedAccNum : undefined);
+
+    if (!permanentAccountNumber) {
+      do {
+        permanentAccountNumber = `10${Math.floor(10000000 + Math.random() * 90000000)}`;
+      } while (
+        Array.from(db.users.values()).some(
+          (u) => u.id !== userId && u.permanentAccountNumber === permanentAccountNumber
+        )
+      );
+    }
+
+    let finalUsername =
+      (typeof existingUserData?.username === 'string' && existingUserData.username.trim()) ||
+      (typeof memUser?.username === 'string' && memUser.username.trim()) ||
+      '';
+    if (!finalUsername) {
+      let generatedUsername = (
+        (typeof username === 'string' && username) ||
+        `${effectiveFirstName}${effectiveLastName.charAt(0)}`
+      )
+        .toLowerCase()
+        .replace(/[^a-z0-9_]/g, '');
+      if (!generatedUsername) generatedUsername = `user${Math.floor(1000 + Math.random() * 9000)}`;
+      finalUsername = generatedUsername;
+      let counter = 1;
+      while (
+        Array.from(db.users.values()).some(
+          (u) => u.id !== userId && u.username.toLowerCase() === finalUsername.toLowerCase()
+        )
+      ) {
+        finalUsername = `${generatedUsername}${counter}`;
+        counter++;
+      }
+    }
+
+    const existingKycStatus = existingUserData?.kycStatus || memUser?.kycStatus;
+    const isVerified = existingKycStatus === 'verified';
+    const shouldPreserveExistingNames = isVerified || isRecoveryAttempt;
+    const resolvedFirstName = shouldPreserveExistingNames
+      ? (typeof existingUserData?.firstName === 'string' && existingUserData.firstName.trim()) || effectiveFirstName
+      : effectiveFirstName;
+    const resolvedLastName = shouldPreserveExistingNames
+      ? (typeof existingUserData?.lastName === 'string' && existingUserData.lastName.trim()) || effectiveLastName
+      : effectiveLastName;
+    const resolvedFullName = `${resolvedFirstName} ${resolvedLastName}`.trim();
+
+    const chkId = `acc_chk_${userId}`;
+    const savId = `acc_sav_${userId}`;
+    const savingsNumber =
+      permanentAccountNumber.length >= 7
+        ? `${permanentAccountNumber.slice(0, 7)}991`
+        : `${permanentAccountNumber}991`;
+
+    const initialAccountDoc: Record<string, any> = {
+      userId,
+      checkingBalance: 0,
+      savingsBalance: 0,
+      investedBalance: 0,
+      accruedEarnings: 0,
+      totalBalance: 0,
+      availableBalance: 0,
+      pendingBalance: 0,
+      loanBalance: 0,
+      permanentAccountNumber,
+      accounts: [
+        {
+          id: chkId,
+          userId,
+          type: 'CHECKING',
+          accountNumber: permanentAccountNumber,
+          routingNumber: '021000021',
+          currency: 'USD',
+          balance: 0,
+          availableBalance: 0,
+          investedBalance: 0,
+          pendingBalance: 0,
+          interestRateAPY: 1.25,
+          status: 'ACTIVE',
+          nickname: 'Monvera Premier Checking',
+        },
+        {
+          id: savId,
+          userId,
+          type: 'SAVINGS',
+          accountNumber: savingsNumber,
+          routingNumber: '021000021',
+          currency: 'USD',
+          balance: 0,
+          availableBalance: 0,
+          investedBalance: 0,
+          pendingBalance: 0,
+          interestRateAPY: 4.85,
+          status: 'ACTIVE',
+          nickname: 'Monvera High-Yield Treasury',
+        },
+      ],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    // Mandatory authoritative Firestore accounts/{userId} provisioning; never overwrite existing balances
+    let persistedAccData: Record<string, any>;
+    const hadExistingAccountDoc = existingAccSnap.exists && Boolean(existingAccData);
+    let accountWasNewlyCreated = false;
+    if (hadExistingAccountDoc && existingAccData) {
+      persistedAccData = existingAccData;
+    } else {
+      if (typeof (accRef as any).create === 'function') {
+        try {
+          await (accRef as any).create(initialAccountDoc);
+          persistedAccData = initialAccountDoc;
+          accountWasNewlyCreated = true;
+        } catch (createErr: any) {
+          const code = createErr?.code;
+          const msg = String(createErr?.message || '');
+          if (code === 6 || code === 'ALREADY_EXISTS' || msg.includes('ALREADY_EXISTS')) {
+            const reReadSnap = await accRef.get();
+            if (!reReadSnap.exists) {
+              throw createErr;
+            }
+            persistedAccData = reReadSnap.data()!;
+            accountWasNewlyCreated = false;
+          } else {
+            throw createErr;
+          }
+        }
+      } else {
+        await accRef.set(initialAccountDoc);
+        persistedAccData = initialAccountDoc;
+        accountWasNewlyCreated = true;
+      }
+    }
+
+    const finalRole =
+      existingUserData?.role && existingUserData.role !== 'admin' && existingUserData.role !== 'super_admin'
+        ? existingUserData.role
+        : existingUserData?.role || (isBusiness ? 'business' : 'customer');
+
+    const finalUser: UserProfile = {
+      ...(memUser || {}),
+      ...(existingUserData || {}),
+      id: userId,
+      username: finalUsername,
+      firstName: resolvedFirstName,
+      lastName: resolvedLastName,
+      fullName: resolvedFullName,
+      email: cleanEmail,
+      phone: existingUserData?.phone || phone || memUser?.phone || '+1 (555) 000-0000',
+      permanentAccountNumber,
+      dateOfBirth: existingUserData?.dateOfBirth || dateOfBirth || memUser?.dateOfBirth,
+      country: existingUserData?.country || country || memUser?.country || 'United States',
+      maritalStatus: existingUserData?.maritalStatus || maritalStatus || body.maritalStatus || memUser?.maritalStatus,
+      address: existingUserData?.address || (typeof address === 'string' ? address.trim() : '') || memUser?.address,
+      taxId: existingUserData?.taxId || body.taxId || memUser?.taxId,
+      avatarUrl:
+        existingUserData?.avatarUrl ||
+        memUser?.avatarUrl ||
+        'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
+      status: existingUserData?.status || memUser?.status || 'active',
+      role: finalRole as UserProfile['role'],
+      membershipTier:
+        existingUserData?.membershipTier ||
+        memUser?.membershipTier ||
+        (isBusiness ? 'Business Platinum' : 'Premier'),
+      twoFactorEnabled: Boolean(existingUserData?.twoFactorEnabled ?? memUser?.twoFactorEnabled ?? false),
+      createdAt: existingUserData?.createdAt || memUser?.createdAt || nowIso,
+      businessName:
+        existingUserData?.businessName ||
+        memUser?.businessName ||
+        (isBusiness ? businessName || `${resolvedFirstName}'s Enterprise` : undefined),
+      kycStatus: (existingKycStatus || 'unverified') as UserProfile['kycStatus'],
+      dailyTransactionLimit: existingUserData?.dailyTransactionLimit || memUser?.dailyTransactionLimit || 1000000,
+    };
+
+    await userRef.set(
+      {
+        ...finalUser,
+        uid: userId,
+        usernameLower: finalUsername.toLowerCase(),
+        ...(!isVerified
+          ? {
+              kycFirstName: resolvedFirstName,
+              kycLastName: resolvedLastName,
+              kycFullName: resolvedFullName,
+            }
+          : {}),
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+
+    db.users.set(userId, finalUser);
+
+    const normalizedMetrics = normalizeBalanceMetricsFromDoc(userId, persistedAccData, permanentAccountNumber);
+    for (const acct of normalizedMetrics.accounts) {
+      db.accounts.set(acct.id, acct);
+    }
+
+    const welcomeNotifId = `notif_welcome_${userId}`;
+    if (accountWasNewlyCreated && !hadExistingAccountDoc && !db.notifications.some((n) => n.id === welcomeNotifId)) {
+      db.notifications.push({
+        id: welcomeNotifId,
+        userId,
+        title: 'Welcome to MONVERA',
+        message: `Your permanent Monvera Account Number is ${permanentAccountNumber}. Your accounts are active and ready.`,
+        type: 'SYSTEM',
+        severity: 'success',
+        read: false,
+        createdAt: nowIso,
+      });
+    }
+
+    return res.json({
+      success: true,
+      user: finalUser,
+      balanceMetrics: normalizedMetrics,
+    });
+  } catch (fsErr: any) {
+    const errCode = fsErr?.code ?? fsErr?.status ?? 'UNKNOWN';
+    const errMsg = String(fsErr?.message || '');
+    const isQuota =
+      errCode === 8 ||
+      errCode === 'RESOURCE_EXHAUSTED' ||
+      errMsg.includes('RESOURCE_EXHAUSTED');
+    const isUnavailable =
+      errCode === 14 ||
+      errCode === 4 ||
+      errCode === 'UNAVAILABLE' ||
+      errCode === 'DEADLINE_EXCEEDED' ||
+      errMsg.includes('UNAVAILABLE') ||
+      errMsg.includes('DEADLINE_EXCEEDED');
+    console.error('[/api/auth/register Firestore provisioning error]', fsErr);
+    return res.status(isQuota || isUnavailable ? 503 : 500).json({
+      success: false,
+      code: isQuota
+        ? 'RESOURCE_EXHAUSTED'
+        : isUnavailable
+        ? 'FIRESTORE_UNAVAILABLE'
+        : 'FIRESTORE_PROVISIONING_FAILED',
+      error: isQuota
+        ? 'Account provisioning temporarily unavailable due to database quota limits. Please retry shortly.'
+        : isUnavailable
+        ? 'Account provisioning temporarily unavailable due to database connectivity. Please retry shortly.'
+        : 'Failed to provision your authoritative banking ledger in Firestore. Please retry.',
+    });
+  }
+}
+
+app.post('/api/auth/register', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleAuthRegister(req, res)
+);
+
+export interface SelfServiceAuthDeps {
+  isAdminFn?: typeof isCallerAdministrator;
+  firestore?: typeof adminFirestore;
+}
+
+// Change Password Endpoint (legacy in-memory endpoint permanently disabled)
+export async function handleChangePassword(
+  _req: AuthenticatedRequest,
+  res: Response,
+  _deps?: SelfServiceAuthDeps
+) {
+  return res.status(410).json({
+    success: false,
+    errorCode: 'LEGACY_PASSWORD_CHANGE_DISABLED',
+    error: 'Legacy password change is disabled. Please use Firebase Authentication password reset.',
   });
+}
 
-  const balanceMetrics = db.getUserBalanceMetrics(userId);
-  res.json({ success: true, user: newUser, balanceMetrics });
-});
+app.post('/api/auth/change-password', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleChangePassword(req, res)
+);
 
-// Change Password Endpoint
-app.post('/api/auth/change-password', (req: Request, res: Response) => {
-  const { userId, currentPassword, newPassword } = req.body;
-  if (!userId || !newPassword) {
-    return res.status(400).json({ error: 'User ID and new password are required.' });
+// Password Reset / Recovery Notification Endpoint (authenticated owner or admin only)
+export async function handleResetPassword(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: SelfServiceAuthDeps
+) {
+  const callerUid = req.auth?.uid;
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
   }
 
-  const result = db.changePassword({ userId, currentPassword, newPassword });
-  if (!result.success) {
-    return res.status(400).json({ error: result.error });
+  const { emailOrAccount, userId: requestedUserId } = req.body || {};
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin = await isAdminCheck(
+    callerUid,
+    req.auth?.email,
+    req.auth,
+    req.headers['x-admin-session'] as string | undefined
+  );
+
+  if (requestedUserId && requestedUserId !== callerUid && !isCallerAdmin) {
+    return res.status(403).json({ error: 'FORBIDDEN: You can only initiate password recovery for your own account.' });
   }
 
-  res.json({ success: true, message: result.message });
-});
-
-// Password Reset / Recovery Endpoint
-app.post('/api/auth/reset-password', (req: Request, res: Response) => {
-  const { emailOrAccount } = req.body;
-  if (!emailOrAccount) {
+  const cleanInput = typeof emailOrAccount === 'string' ? emailOrAccount.trim() : '';
+  if (!cleanInput && !isCallerAdmin) {
     return res.status(400).json({ error: 'Email or Account Number is required.' });
   }
 
-  const result = db.resetPassword(emailOrAccount);
+  const cleanNormalized = cleanInput.toLowerCase().replace(/[-\s]/g, '');
+  const callerUser = db.users.get(callerUid);
+  const callerEmail = (req.auth?.email || callerUser?.email || '').trim().toLowerCase();
+
+  if (!isCallerAdmin) {
+    const matchedTarget = Array.from(db.users.values()).find(
+      (u) =>
+        u.email.toLowerCase() === cleanInput.toLowerCase() ||
+        u.permanentAccountNumber.replace(/[-\s]/g, '') === cleanNormalized
+    );
+    if (matchedTarget && matchedTarget.id !== callerUid) {
+      return res.status(403).json({ error: 'FORBIDDEN: You can only reset your own account password.' });
+    }
+    if (cleanInput.includes('@') && callerEmail && cleanInput.toLowerCase() !== callerEmail) {
+      return res.status(403).json({ error: 'FORBIDDEN: You can only reset your own account password.' });
+    }
+  }
+
+  const lookupKey = isCallerAdmin ? cleanInput : (callerUser?.email || callerEmail || cleanInput);
+  if (!lookupKey) {
+    return res.status(400).json({ error: 'Email or Account Number is required.' });
+  }
+
+  const result = db.resetPassword(lookupKey);
   if (!result.success) {
     return res.status(400).json({ error: result.error });
   }
 
-  res.json({ success: true, message: result.message });
-});
+  return res.json({ success: true, message: result.message });
+}
+
+app.post('/api/auth/reset-password', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleResetPassword(req, res)
+);
 
 // Update Profile Avatar Endpoint
-app.post('/api/auth/update-avatar', (req: Request, res: Response) => {
-  const { userId, avatarUrl } = req.body;
-  if (!userId || !avatarUrl) {
-    return res.status(400).json({ error: 'User ID and avatar URL are required.' });
+export async function handleUpdateAvatar(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: SelfServiceAuthDeps
+) {
+  const callerUid = req.auth?.uid;
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
   }
 
-  const user = db.users.get(userId);
+  const { userId, avatarUrl } = req.body || {};
+  const requestedUserId = typeof userId === 'string' ? userId.trim() : '';
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin =
+    requestedUserId && requestedUserId !== callerUid
+      ? await isAdminCheck(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
+      : false;
+
+  if (requestedUserId && requestedUserId !== callerUid && !isCallerAdmin) {
+    return res.status(403).json({ error: 'FORBIDDEN: You can only update your own profile avatar.' });
+  }
+
+  const effectiveUserId = isCallerAdmin && requestedUserId ? requestedUserId : callerUid;
+  if (!avatarUrl) {
+    return res.status(400).json({ error: 'Avatar URL is required.' });
+  }
+
+  const fs = deps?.firestore || adminFirestore;
+  let user = db.users.get(effectiveUserId);
+  if (!user) {
+    try {
+      const snap = await fs.collection('users').doc(effectiveUserId).get();
+      if (snap.exists) {
+        user = { id: effectiveUserId, ...snap.data() } as UserProfile;
+      }
+    } catch {}
+  }
   if (!user) {
     return res.status(404).json({ error: 'User account not found.' });
   }
 
   user.avatarUrl = avatarUrl;
-  db.users.set(userId, user);
+  db.users.set(effectiveUserId, user);
 
-  res.json({ success: true, user });
-});
+  return res.json({ success: true, user });
+}
+
+app.post('/api/auth/update-avatar', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleUpdateAvatar(req, res)
+);
 
 // --- USER PROFILE UPDATE ENDPOINT ---
 // Authenticated endpoint allowing customers to correct legal name, phone, address, etc. before verification
 // Permanently locks verified legal name once customer has reached 'verified' status
-app.post('/api/user/profile', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const { userId, firstName, lastName, phone, dateOfBirth, country, address, streetAddress, maritalStatus, businessName } = req.body;
-  const effectiveUserId = req.auth?.uid || userId;
-
-  if (!effectiveUserId) {
-    return res.status(400).json({ error: 'userId is required' });
+export async function handleUpdateUserProfile(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: SelfServiceAuthDeps
+) {
+  const callerUid = req.auth?.uid;
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
   }
 
-  if (req.auth?.uid && req.auth.uid !== effectiveUserId && !(await isCallerAdministrator(req.auth.uid, req.auth.email, req.auth))) {
+  const { userId, firstName, lastName, phone, dateOfBirth, country, address, streetAddress, maritalStatus, businessName } = req.body || {};
+  const requestedUserId = typeof userId === 'string' ? userId.trim() : '';
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin =
+    requestedUserId && requestedUserId !== callerUid
+      ? await isAdminCheck(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
+      : false;
+
+  if (requestedUserId && requestedUserId !== callerUid && !isCallerAdmin) {
     return res.status(403).json({ error: 'FORBIDDEN: You can only update your own user profile.' });
   }
 
+  const effectiveUserId = isCallerAdmin && requestedUserId ? requestedUserId : callerUid;
+  const fs = deps?.firestore || adminFirestore;
+
   try {
-    const userDocRef = adminFirestore.collection('users').doc(effectiveUserId);
+    const userDocRef = fs.collection('users').doc(effectiveUserId);
     const userDocSnap = await userDocRef.get();
     const existingFsData = userDocSnap.exists ? userDocSnap.data()! : {};
     const existingKycStatus = existingFsData.kycStatus || db.users.get(effectiveUserId)?.kycStatus || 'unverified';
@@ -576,12 +854,16 @@ app.post('/api/user/profile', optionalFirebaseAuth, async (req: AuthenticatedReq
       }
     }
 
-    res.json({ success: true, user: memUser || updatePayload });
+    return res.json({ success: true, user: memUser || updatePayload });
   } catch (err: any) {
     console.error('[POST /api/user/profile] Error:', err);
-    res.status(500).json({ error: err?.message || 'Failed to update user profile' });
+    return res.status(500).json({ error: 'Failed to update user profile' });
   }
-});
+}
+
+app.post('/api/user/profile', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleUpdateUserProfile(req, res)
+);
 
 // --- PROTECTED KYC DOCUMENT INSPECTION ENDPOINT ---
 // Allows authenticated owner and authorized administrators to securely retrieve submitted verification documents
@@ -669,7 +951,16 @@ app.get('/api/kyc/documents/:userId/:docType', optionalFirebaseAuth, async (req:
 // --- AUTHORITATIVE KYC SUBMIT ENDPOINT ---
 // Authenticated submission persisted durably to Firestore via Admin SDK
 // Separates document images into subcollections to prevent 1 MiB document size overflow
-app.post('/api/kyc/submit', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+export async function handleSubmitKyc(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: SelfServiceAuthDeps
+) {
+  const callerUid = req.auth?.uid;
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
+  }
+
   const {
     userId,
     fullName,
@@ -691,24 +982,30 @@ app.post('/api/kyc/submit', optionalFirebaseAuth, async (req: AuthenticatedReque
     ssnImage,
     isResubmission,
     reviewDurationMinutes,
-  } = req.body;
+  } = req.body || {};
 
-  const callerUid = req.auth?.uid;
-  const targetUserId = userId || callerUid;
+  const requestedUserId = typeof userId === 'string' ? userId.trim() : '';
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin =
+    requestedUserId && requestedUserId !== callerUid
+      ? await isAdminCheck(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
+      : false;
 
-  if (!targetUserId || !documentType || !documentNumber?.trim()) {
-    return res.status(400).json({ error: 'User ID, document type, and document number are required.' });
+  if (requestedUserId && requestedUserId !== callerUid && !isCallerAdmin) {
+    return res.status(403).json({ error: 'FORBIDDEN: You can only submit KYC documents for your own account.' });
   }
 
-  if (callerUid && callerUid !== targetUserId && !(await isCallerAdministrator(callerUid, req.auth?.email, req.auth))) {
-    return res.status(403).json({ error: 'FORBIDDEN: You can only submit KYC documents for your own account.' });
+  const targetUserId = isCallerAdmin && requestedUserId ? requestedUserId : callerUid;
+  if (!targetUserId || !documentType || !documentNumber?.trim()) {
+    return res.status(400).json({ error: 'Document type and document number are required.' });
   }
 
   const cleanDocNum = documentNumber.trim();
   const now = new Date().toISOString();
+  const fs = deps?.firestore || adminFirestore;
 
   try {
-    const userRef = adminFirestore.collection('users').doc(targetUserId);
+    const userRef = fs.collection('users').doc(targetUserId);
     const existingSnap = await userRef.get();
     const existingData = existingSnap.exists ? existingSnap.data()! : {};
     const existingUser = db.users.get(targetUserId);
@@ -834,7 +1131,7 @@ app.post('/api/kyc/submit', optionalFirebaseAuth, async (req: AuthenticatedReque
     await userRef.set(profileUpdate, { merge: true });
 
     // 5. Also log a permanent submission audit record in kyc_submissions collection
-    await adminFirestore.collection('kyc_submissions').doc(targetUserId).set({
+    await fs.collection('kyc_submissions').doc(targetUserId).set({
       userId: targetUserId,
       fullName: cleanFullName,
       firstName: derivedFirstName,
@@ -909,12 +1206,16 @@ app.post('/api/kyc/submit', optionalFirebaseAuth, async (req: AuthenticatedReque
       },
     });
 
-    res.json({ success: true, user: updatedUser });
+    return res.json({ success: true, user: updatedUser });
   } catch (err: any) {
     console.error('[POST /api/kyc/submit] Error:', err);
-    res.status(500).json({ error: err?.message || 'Failed to submit KYC verification documents' });
+    return res.status(500).json({ error: 'Failed to submit KYC verification documents' });
   }
-});
+}
+
+app.post('/api/kyc/submit', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleSubmitKyc(req, res)
+);
 
 // Helper for authoritative admin KYC approval
 async function executeAuthoritativeKycApproval(userId: string, adminId: string, passedProfile?: any) {
@@ -1208,12 +1509,25 @@ app.get('/api/accounts/balance', requireFirebaseAuth, (req: AuthenticatedRequest
   handleGetAccountBalance(req, res)
 );
 
-// Lookup recipient by Account Number OR Username before transfer confirmation
-app.get('/api/accounts/lookup', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const { accountNumber, username, query: rawQuery, currentUserId: queryUserId } = req.query;
+export interface AccountLookupHandlerDeps {
+  resolveRecipientFn?: typeof resolveRecipientUser;
+}
+
+// Lookup recipient by Account Number OR Username before transfer confirmation (authenticated only, masked account number)
+export async function handleAccountLookup(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: AccountLookupHandlerDeps
+) {
+  const callerUid = req.auth?.uid;
+  if (!callerUid) {
+    return res.status(401).json({ valid: false, error: 'UNAUTHORIZED: Authentication is required.' });
+  }
+
+  const { accountNumber, username, query: rawQuery } = req.query;
   const rawInput = (rawQuery || accountNumber || username || '') as string;
-  const currentUserId = req.auth?.uid || (queryUserId as string);
-  
+  const currentUserId = callerUid;
+
   if (!rawInput.trim()) {
     return res.status(400).json({ valid: false, error: 'Account number or username is required' });
   }
@@ -1221,22 +1535,22 @@ app.get('/api/accounts/lookup', optionalFirebaseAuth, async (req: AuthenticatedR
   const cleanInput = rawInput.trim().replace(/^@/, '').replace(/[-\s]/g, '').toLowerCase();
 
   try {
-    const resolution = await resolveRecipientUser(rawInput.trim());
+    const resolveFn = deps?.resolveRecipientFn || resolveRecipientUser;
+    const resolution = await resolveFn(rawInput.trim());
     if (!resolution || !resolution.success || !resolution.uid) {
       if (resolution && resolution.isAmbiguous) {
         return res.status(400).json({ valid: false, error: resolution.error, isAmbiguous: true });
       }
-      return res.status(404).json({ valid: false, error: resolution?.error || `No Monvera account found with username or account number "${rawInput}".` });
+      return res.status(404).json({ valid: false, error: resolution?.error || 'No Monvera account found matching that username or account number.' });
     }
 
     const recipientUid = resolution.uid;
     const recipientData = resolution.data || {};
 
     if (
-      currentUserId &&
-      (recipientUid === currentUserId ||
-        (recipientData.permanentAccountNumber &&
-          recipientData.permanentAccountNumber.replace(/[-\s]/g, '') === currentUserId))
+      recipientUid === currentUserId ||
+      (recipientData.permanentAccountNumber &&
+        recipientData.permanentAccountNumber.replace(/[-\s]/g, '') === currentUserId)
     ) {
       return res.status(400).json({ valid: false, error: 'You cannot send an external transfer to yourself.' });
     }
@@ -1245,7 +1559,8 @@ app.get('/api/accounts/lookup', optionalFirebaseAuth, async (req: AuthenticatedR
       return res.status(400).json({ valid: false, error: 'Recipient account is temporarily restricted.' });
     }
 
-    const accNum = recipientData.permanentAccountNumber || recipientData.accountNumber || '1000000000';
+    const accNum = String(recipientData.permanentAccountNumber || recipientData.accountNumber || '');
+    const maskedAcc = accNum.length >= 4 ? `•••• ${accNum.slice(-4)}` : '••••';
     const recipientDetails = {
       id: recipientUid,
       recipientId: recipientUid,
@@ -1253,8 +1568,7 @@ app.get('/api/accounts/lookup', optionalFirebaseAuth, async (req: AuthenticatedR
       lastName: recipientData.lastName || 'Customer',
       username: recipientData.username || cleanInput,
       avatarUrl: recipientData.avatarUrl || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
-      permanentAccountNumber: accNum,
-      maskedAccountNumber: `•••• ${accNum.slice(-4)}`,
+      maskedAccountNumber: maskedAcc,
       membershipTier: recipientData.membershipTier || 'Premier',
       verified: true,
     };
@@ -1264,9 +1578,14 @@ app.get('/api/accounts/lookup', optionalFirebaseAuth, async (req: AuthenticatedR
       recipient: recipientDetails,
     });
   } catch (err: any) {
-    return res.status(500).json({ valid: false, error: err?.message || 'Server error looking up recipient.' });
+    console.error('[GET /api/accounts/lookup] Error:', err);
+    return res.status(500).json({ valid: false, error: 'Server error looking up recipient.' });
   }
-});
+}
+
+app.get('/api/accounts/lookup', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleAccountLookup(req, res)
+);
 
 async function fetchAuthoritativeCustomerContact(
   userId: string
@@ -1977,11 +2296,11 @@ export async function handleStripeWebhook(
 
 app.post('/api/stripe/webhook', (req: Request, res: Response) => handleStripeWebhook(req, res));
 
-// Webhook status endpoint
-app.get('/api/webhooks/status', (req: Request, res: Response) => {
+// Webhook status endpoint (Administrator only)
+export function handleGetWebhookStatus(_req: AuthenticatedRequest, res: Response) {
   const stripeConfigured = isStripeConfigured();
   const webhookSecretConfigured = Boolean(process.env.STRIPE_WEBHOOK_SECRET);
-  res.json({
+  return res.json({
     success: true,
     stripeConfigured,
     webhookSecretConfigured,
@@ -1993,21 +2312,92 @@ app.get('/api/webhooks/status', (req: Request, res: Response) => {
       'charge.refunded',
     ],
   });
-});
+}
 
-// Generic inbound webhook handler (for custom fintech partners or external aggregators)
-app.post('/api/webhooks/incoming', (req: Request, res: Response) => {
+app.get('/api/webhooks/status', requireAdminAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleGetWebhookStatus(req, res)
+);
+
+export interface IncomingWebhookDeps {
+  webhookSecret?: string;
+}
+
+// Generic inbound webhook handler (requires HMAC-SHA256 signature verification; fails closed)
+export function handleIncomingWebhook(
+  req: Request,
+  res: Response,
+  deps?: IncomingWebhookDeps
+) {
+  const secret = (
+    deps?.webhookSecret ??
+    process.env.INCOMING_WEBHOOK_SECRET ??
+    process.env.WEBHOOK_SIGNING_SECRET ??
+    ''
+  ).trim();
+
+  if (!secret) {
+    return res.status(503).json({
+      success: false,
+      received: false,
+      errorCode: 'INCOMING_WEBHOOK_UNCONFIGURED',
+      error: 'Inbound webhook signature verification is not configured.',
+    });
+  }
+
+  const rawSigHeader = req.headers['x-monvera-signature'] || req.headers['x-webhook-signature'];
+  const sigHeader = Array.isArray(rawSigHeader) ? rawSigHeader[0] : rawSigHeader;
+  if (!sigHeader || typeof sigHeader !== 'string' || !sigHeader.trim()) {
+    return res.status(401).json({
+      success: false,
+      received: false,
+      errorCode: 'MISSING_WEBHOOK_SIGNATURE',
+      error: 'UNAUTHORIZED: Missing webhook signature header.',
+    });
+  }
+
+  const providedHex = sigHeader.trim().replace(/^sha256=/i, '').toLowerCase();
+  const rawBody = (req as any).rawBody;
+  const payloadBytes = Buffer.isBuffer(rawBody)
+    ? rawBody
+    : typeof rawBody === 'string'
+      ? Buffer.from(rawBody, 'utf8')
+      : Buffer.from(JSON.stringify(req.body || {}), 'utf8');
+
+  const expectedHex = crypto.createHmac('sha256', secret).update(payloadBytes).digest('hex').toLowerCase();
+
+  let validSig = false;
+  try {
+    const providedBuf = Buffer.from(providedHex, 'hex');
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    if (providedBuf.length === expectedBuf.length && providedBuf.length > 0) {
+      validSig = crypto.timingSafeEqual(providedBuf, expectedBuf);
+    }
+  } catch {
+    validSig = false;
+  }
+
+  if (!validSig) {
+    return res.status(401).json({
+      success: false,
+      received: false,
+      errorCode: 'INVALID_WEBHOOK_SIGNATURE',
+      error: 'UNAUTHORIZED: Invalid webhook signature.',
+    });
+  }
+
   const payload = req.body || {};
-  const eventType = payload.event || payload.type || 'generic.webhook';
-  console.log(`[Webhooks Inbound] Event '${eventType}' received:`, JSON.stringify(payload).slice(0, 150));
+  const eventType = typeof payload.event === 'string' ? payload.event : (typeof payload.type === 'string' ? payload.type : 'generic.webhook');
+  console.log(`[Webhooks Inbound] Verified event '${eventType}' received.`);
 
-  res.json({
+  return res.json({
     success: true,
     received: true,
     event: eventType,
     processedAt: new Date().toISOString(),
   });
-});
+}
+
+app.post('/api/webhooks/incoming', (req: Request, res: Response) => handleIncomingWebhook(req, res));
 
 // Sandbox Webhook Simulator for non-production admin testing only (never touches Firestore)
 export function handleWebhookTestSimulate(req: AuthenticatedRequest, res: Response) {
@@ -3218,13 +3608,38 @@ app.get('/api/transactions', requireFirebaseAuth, async (req: AuthenticatedReque
   res.json({ transactions: txs });
 });
 
+export interface GetInvestmentsHandlerDeps {
+  firestore?: typeof adminFirestore;
+  isAdminFn?: typeof isCallerAdministrator;
+}
+
 // --- INVESTMENTS CENTER ---
-app.get('/api/investments', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const userId = (req.query.userId as string) || req.auth?.uid;
-  if (!userId) return res.status(400).json({ error: 'userId required' });
+export async function handleGetInvestments(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: GetInvestmentsHandlerDeps
+) {
+  const callerUid = req.auth?.uid;
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
+  }
+
+  const requestedUserId = (req.query.userId as string | undefined)?.trim();
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin =
+    requestedUserId && requestedUserId !== callerUid
+      ? await isAdminCheck(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
+      : false;
+
+  if (requestedUserId && requestedUserId !== callerUid && !isCallerAdmin) {
+    return res.status(403).json({ error: 'FORBIDDEN: You are not authorized to view another customer\'s investments.' });
+  }
+
+  const userId = isCallerAdmin && requestedUserId ? requestedUserId : callerUid;
+  const fs = deps?.firestore || adminFirestore;
 
   try {
-    const fsSnap = await adminFirestore.collection('investments').where('userId', '==', userId).get();
+    const fsSnap = await fs.collection('investments').where('userId', '==', userId).get();
     const fsInvestments: any[] = [];
     fsSnap.forEach((doc) => fsInvestments.push(doc.data()));
 
@@ -3239,21 +3654,25 @@ app.get('/api/investments', optionalFirebaseAuth, async (req: AuthenticatedReque
 
     const earnings = db.investmentEarnings.filter((e) => e.userId === userId);
 
-    res.json({
+    return res.json({
       investments: Array.from(userInvestmentsMap.values()),
       earnings,
       supportedTerms: [60, 90, 120, 150, 180, 210, 240, 270, 300, 330, 360],
     });
-  } catch (err: any) {
+  } catch {
     const userInvestments = Array.from(db.investments.values()).filter((i) => i.userId === userId);
     const earnings = db.investmentEarnings.filter((e) => e.userId === userId);
-    res.json({
+    return res.json({
       investments: userInvestments,
       earnings,
       supportedTerms: [60, 90, 120, 150, 180, 210, 240, 270, 300, 330, 360],
     });
   }
-});
+}
+
+app.get('/api/investments', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleGetInvestments(req, res)
+);
 
 export interface CreateInvestmentHandlerDeps {
   firestore?: typeof adminFirestore;
@@ -3644,45 +4063,87 @@ app.post('/api/cards/:id/update-limits', optionalFirebaseAuth, async (req: Authe
 });
 
 // --- NOTIFICATIONS & SECURITY ---
-app.get('/api/notifications', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+export interface NotificationsHandlerDeps {
+  firestore?: typeof adminFirestore;
+  isAdminFn?: typeof isCallerAdministrator;
+  firebaseConfiguredFn?: () => boolean;
+}
+
+export async function handleGetNotifications(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: NotificationsHandlerDeps
+) {
   const callerUid = req.auth?.uid;
-  const isCallerAdmin = callerUid
-    ? await isCallerAdministrator(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
-    : false;
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
+  }
+
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin = await isAdminCheck(
+    callerUid,
+    req.auth?.email,
+    req.auth,
+    req.headers['x-admin-session'] as string | undefined
+  );
 
   const requestedUserId = (req.query.userId as string | undefined)?.trim();
   const accountNumber = (req.query.accountNumber as string | undefined)?.trim();
 
-  if (callerUid && !isCallerAdmin && requestedUserId && requestedUserId !== callerUid) {
+  if (!isCallerAdmin && requestedUserId && requestedUserId !== callerUid) {
     return res.status(403).json({ error: 'FORBIDDEN: You are not authorized to view another customer\'s notifications.' });
   }
 
-  const targetUserId = isCallerAdmin && requestedUserId ? requestedUserId : (callerUid || requestedUserId);
-  if (!targetUserId) {
-    return res.status(400).json({ error: 'userId is required' });
-  }
+  const targetUserId = isCallerAdmin && requestedUserId ? requestedUserId : callerUid;
+  const fs = deps?.firestore || adminFirestore;
+  const fbConfigured = deps?.firebaseConfiguredFn ? deps.firebaseConfiguredFn() : isFirebaseAdminConfigured();
 
   const matchedUserIds = new Set<string>([targetUserId]);
-  const user =
-    db.users.get(targetUserId) ||
-    Array.from(db.users.values()).find(
-      (u) =>
-        u.id === targetUserId ||
-        (accountNumber && u.permanentAccountNumber === accountNumber)
-    );
-  if (user && user.id === targetUserId && user.permanentAccountNumber) {
-    matchedUserIds.add(user.permanentAccountNumber);
+  const memUser = db.users.get(targetUserId);
+  let verifiedAccountNumber = memUser?.permanentAccountNumber;
+
+  if (!verifiedAccountNumber && fbConfigured) {
+    try {
+      const uSnap = await fs.collection('users').doc(targetUserId).get();
+      if (uSnap.exists) {
+        const uData = uSnap.data() || {};
+        if (typeof uData.permanentAccountNumber === 'string' && uData.permanentAccountNumber.trim()) {
+          verifiedAccountNumber = uData.permanentAccountNumber.trim();
+        }
+      }
+    } catch {}
   }
-  if (accountNumber && (!user || user.id === targetUserId)) {
-    matchedUserIds.add(accountNumber);
+
+  if (accountNumber && !isCallerAdmin) {
+    const cleanRequestedAcc = accountNumber.replace(/[-\s]/g, '');
+    const cleanVerifiedAcc = (verifiedAccountNumber || '').replace(/[-\s]/g, '');
+    const memOwner = Array.from(db.users.values()).find(
+      (u) => (u.permanentAccountNumber || '').replace(/[-\s]/g, '') === cleanRequestedAcc
+    );
+    if (
+      (memOwner && memOwner.id !== targetUserId) ||
+      (cleanVerifiedAcc && cleanRequestedAcc !== cleanVerifiedAcc)
+    ) {
+      return res.status(403).json({ error: 'FORBIDDEN: You cannot query notifications for another account number.' });
+    }
+  }
+
+  if (verifiedAccountNumber) {
+    matchedUserIds.add(verifiedAccountNumber);
+  }
+  const effectiveLegacyAccountNumber = isCallerAdmin
+    ? (accountNumber || verifiedAccountNumber)
+    : verifiedAccountNumber;
+  if (effectiveLegacyAccountNumber) {
+    matchedUserIds.add(effectiveLegacyAccountNumber);
   }
 
   const notifMap = new Map<string, any>();
 
   // 1. Authoritative notifications from Firestore (only belonging to targetUserId)
-  if (isFirebaseAdminConfigured()) {
+  if (fbConfigured) {
     try {
-      const fsSnap = await adminFirestore
+      const fsSnap = await fs
         .collection('notifications')
         .where('userId', '==', targetUserId)
         .get();
@@ -3694,12 +4155,12 @@ app.get('/api/notifications', optionalFirebaseAuth, async (req: AuthenticatedReq
         }
       });
 
-      // Also include any legacy docs keyed by customer accountNumber if different from UID
-      if (accountNumber && accountNumber !== targetUserId) {
+      // Also include any legacy docs keyed by customer's verified accountNumber if different from UID
+      if (effectiveLegacyAccountNumber && effectiveLegacyAccountNumber !== targetUserId) {
         try {
-          const accSnap = await adminFirestore
+          const accSnap = await fs
             .collection('notifications')
-            .where('userId', '==', accountNumber)
+            .where('userId', '==', effectiveLegacyAccountNumber)
             .get();
           accSnap.forEach((d) => {
             const data = d.data();
@@ -3732,65 +4193,114 @@ app.get('/api/notifications', optionalFirebaseAuth, async (req: AuthenticatedReq
     (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
   );
 
-  res.json({ notifications: userNotifs });
-});
+  return res.json({ notifications: userNotifs });
+}
 
-app.post('/api/notifications/read', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+app.get('/api/notifications', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleGetNotifications(req, res)
+);
+
+export async function handleMarkNotificationRead(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: NotificationsHandlerDeps
+) {
   const callerUid = req.auth?.uid;
-  const isCallerAdmin = callerUid
-    ? await isCallerAdministrator(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
-    : false;
-
-  const { notificationId, userId: bodyUserId } = req.body || {};
-  if (!notificationId || !bodyUserId) {
-    return res.status(400).json({ error: 'notificationId and userId are required' });
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
   }
 
-  if (callerUid && !isCallerAdmin && bodyUserId !== callerUid) {
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin = await isAdminCheck(
+    callerUid,
+    req.auth?.email,
+    req.auth,
+    req.headers['x-admin-session'] as string | undefined
+  );
+
+  const { notificationId, userId: bodyUserId } = req.body || {};
+  if (!notificationId) {
+    return res.status(400).json({ error: 'notificationId is required' });
+  }
+
+  if (!isCallerAdmin && bodyUserId && bodyUserId !== callerUid) {
     return res.status(403).json({ error: 'FORBIDDEN: You cannot modify another customer\'s notification state.' });
   }
 
-  const targetUserId = isCallerAdmin ? bodyUserId : (callerUid || bodyUserId);
+  const targetUserId = isCallerAdmin && bodyUserId ? bodyUserId : callerUid;
   const readAt = new Date().toISOString();
-  let updated = db.markNotificationAsRead(notificationId, targetUserId);
+  const fs = deps?.firestore || adminFirestore;
+  const fbConfigured = deps?.firebaseConfiguredFn ? deps.firebaseConfiguredFn() : isFirebaseAdminConfigured();
 
-  if (isFirebaseAdminConfigured()) {
+  const memOwnerAcc = db.users.get(targetUserId)?.permanentAccountNumber;
+  const existingMemNotif = db.notifications.find((n) => n.id === notificationId);
+  if (
+    existingMemNotif &&
+    !isCallerAdmin &&
+    existingMemNotif.userId !== targetUserId &&
+    (!memOwnerAcc || existingMemNotif.userId !== memOwnerAcc)
+  ) {
+    return res.status(403).json({ error: 'FORBIDDEN: Notification belongs to another customer.' });
+  }
+
+  if (fbConfigured) {
     try {
-      const docRef = adminFirestore.collection('notifications').doc(notificationId);
+      const docRef = fs.collection('notifications').doc(notificationId);
       const snap = await docRef.get();
       if (snap.exists) {
         const data = snap.data() || {};
-        if (!isCallerAdmin && data.userId && data.userId !== targetUserId) {
+        if (
+          !isCallerAdmin &&
+          data.userId &&
+          data.userId !== targetUserId &&
+          (!memOwnerAcc || data.userId !== memOwnerAcc)
+        ) {
           return res.status(403).json({ error: 'FORBIDDEN: Notification belongs to another customer.' });
         }
         await docRef.set({ read: true, readAt }, { merge: true });
-        updated = true;
+        db.markNotificationAsRead(notificationId, targetUserId);
+        return res.json({ success: true });
       }
     } catch (err: any) {
       console.warn('[/api/notifications/read] Firestore update note:', err?.message || err);
     }
   }
 
-  res.json({ success: updated });
-});
+  const updated = db.markNotificationAsRead(notificationId, targetUserId);
+  return res.json({ success: updated });
+}
 
-app.post('/api/notifications/read-all', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/notifications/read', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleMarkNotificationRead(req, res)
+);
+
+export async function handleMarkAllNotificationsRead(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: NotificationsHandlerDeps
+) {
   const callerUid = req.auth?.uid;
-  const isCallerAdmin = callerUid
-    ? await isCallerAdministrator(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
-    : false;
-
-  const { userId: bodyUserId } = req.body || {};
-  if (!bodyUserId && !callerUid) {
-    return res.status(400).json({ error: 'userId is required' });
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
   }
 
-  if (callerUid && !isCallerAdmin && bodyUserId && bodyUserId !== callerUid) {
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin = await isAdminCheck(
+    callerUid,
+    req.auth?.email,
+    req.auth,
+    req.headers['x-admin-session'] as string | undefined
+  );
+
+  const { userId: bodyUserId } = req.body || {};
+  if (!isCallerAdmin && bodyUserId && bodyUserId !== callerUid) {
     return res.status(403).json({ error: 'FORBIDDEN: You cannot mark another customer\'s notifications as read.' });
   }
 
-  const targetUserId = isCallerAdmin && bodyUserId ? bodyUserId : (callerUid || bodyUserId);
+  const targetUserId = isCallerAdmin && bodyUserId ? bodyUserId : callerUid;
   const readAt = new Date().toISOString();
+  const fs = deps?.firestore || adminFirestore;
+  const fbConfigured = deps?.firebaseConfiguredFn ? deps.firebaseConfiguredFn() : isFirebaseAdminConfigured();
 
   db.notifications.forEach((n) => {
     if (n.userId === targetUserId) {
@@ -3798,15 +4308,15 @@ app.post('/api/notifications/read-all', optionalFirebaseAuth, async (req: Authen
     }
   });
 
-  if (isFirebaseAdminConfigured()) {
+  if (fbConfigured) {
     try {
-      const snap = await adminFirestore
+      const snap = await fs
         .collection('notifications')
         .where('userId', '==', targetUserId)
         .where('read', '==', false)
         .get();
       if (!snap.empty) {
-        const batch = adminFirestore.batch();
+        const batch = fs.batch();
         snap.docs.forEach((d) => {
           batch.set(d.ref, { read: true, readAt }, { merge: true });
         });
@@ -3817,8 +4327,12 @@ app.post('/api/notifications/read-all', optionalFirebaseAuth, async (req: Authen
     }
   }
 
-  res.json({ success: true });
-});
+  return res.json({ success: true });
+}
+
+app.post('/api/notifications/read-all', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleMarkAllNotificationsRead(req, res)
+);
 
 app.post('/api/support/reply', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
   const { notificationId, userId, message } = req.body || {};
@@ -3991,20 +4505,68 @@ app.post('/api/push/unregister', requireFirebaseAuth, async (req: AuthenticatedR
   }
 });
 
-app.get('/api/security/sessions', (req: Request, res: Response) => {
-  const userId = req.query.userId as string;
-  const userSessions = db.sessions.get(userId) || [];
-  res.json({ sessions: userSessions });
-});
+export async function handleGetSecuritySessions(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: SelfServiceAuthDeps
+) {
+  const callerUid = req.auth?.uid;
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
+  }
 
-app.post('/api/security/sessions/:id/terminate', (req: Request, res: Response) => {
+  const requestedUserId = (req.query.userId as string | undefined)?.trim();
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin =
+    requestedUserId && requestedUserId !== callerUid
+      ? await isAdminCheck(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
+      : false;
+
+  if (requestedUserId && requestedUserId !== callerUid && !isCallerAdmin) {
+    return res.status(403).json({ error: 'FORBIDDEN: You can only view your own active sessions.' });
+  }
+
+  const userId = isCallerAdmin && requestedUserId ? requestedUserId : callerUid;
+  const userSessions = db.sessions.get(userId) || [];
+  return res.json({ sessions: userSessions });
+}
+
+app.get('/api/security/sessions', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleGetSecuritySessions(req, res)
+);
+
+export async function handleTerminateSecuritySession(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: SelfServiceAuthDeps
+) {
+  const callerUid = req.auth?.uid;
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
+  }
+
   const { id } = req.params;
-  const { userId } = req.body;
+  const requestedUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin =
+    requestedUserId && requestedUserId !== callerUid
+      ? await isAdminCheck(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
+      : false;
+
+  if (requestedUserId && requestedUserId !== callerUid && !isCallerAdmin) {
+    return res.status(403).json({ error: 'FORBIDDEN: You can only terminate your own sessions.' });
+  }
+
+  const userId = isCallerAdmin && requestedUserId ? requestedUserId : callerUid;
   const currentSessions = db.sessions.get(userId) || [];
   const updated = currentSessions.filter((s) => s.id !== id);
   db.sessions.set(userId, updated);
-  res.json({ success: true, sessions: updated });
-});
+  return res.json({ success: true, sessions: updated });
+}
+
+app.post('/api/security/sessions/:id/terminate', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleTerminateSecuritySession(req, res)
+);
 
 // --- ADMIN SYSTEM & GOVERNANCE ---
 app.get('/api/admin/verify-session', requireAdminAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -5746,30 +6308,77 @@ app.get('/api/loans', requireFirebaseAuth, async (req: AuthenticatedRequest, res
   }
 });
 
-app.get('/api/loans/eligibility', (req: Request, res: Response) => {
-  const userId = req.query.userId as string;
-  if (!userId) {
-    return res.status(400).json({ error: 'userId is required' });
+export interface LoanHandlerDeps {
+  firestore?: typeof adminFirestore;
+  isAdminFn?: typeof isCallerAdministrator;
+  checkOutstandingFn?: typeof checkUserHasOutstandingLoan;
+  repayFn?: typeof executeServerLoanRepayment;
+}
+
+export async function handleGetLoanEligibility(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: LoanHandlerDeps
+) {
+  const callerUid = req.auth?.uid;
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
   }
+
+  const requestedUserId = (req.query.userId as string | undefined)?.trim();
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin =
+    requestedUserId && requestedUserId !== callerUid
+      ? await isAdminCheck(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
+      : false;
+
+  if (requestedUserId && requestedUserId !== callerUid && !isCallerAdmin) {
+    return res.status(403).json({ error: 'FORBIDDEN: You can only check loan eligibility for your own account.' });
+  }
+
+  const effectiveUserId = isCallerAdmin && requestedUserId ? requestedUserId : callerUid;
   const queryVolume = Number(req.query.volume);
-  const dbVolume = db.calculateUserTransactionVolume(userId);
+  const dbVolume = db.calculateUserTransactionVolume(effectiveUserId);
   const volume = !isNaN(queryVolume) && queryVolume > dbVolume ? queryVolume : dbVolume;
   const eligibility = db.getLoanEligibilityTier(volume);
-  res.json({ volume, ...eligibility });
-});
+  return res.json({ volume, ...eligibility });
+}
 
-app.post('/api/loans/apply', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const { userId, amount, termMonths, purpose, employmentOrBusinessDetails, annualIncomeOrRevenue, collateralDescription, fallbackUser, applicantName, applicantEmail, applicantPhone, permanentAccountNumber } = req.body;
-  if (!userId || !amount) {
-    return res.status(400).json({ error: 'User ID and loan amount are required.' });
+app.get('/api/loans/eligibility', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleGetLoanEligibility(req, res)
+);
+
+export async function handleApplyLoan(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: LoanHandlerDeps
+) {
+  const callerUid = req.auth?.uid;
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
   }
 
-  const callerUid = req.auth?.uid;
-  const isCallerAdmin = await isCallerAdministrator(callerUid, req.auth?.email, req.auth);
-  const effectiveUserId = (callerUid && !isCallerAdmin) ? callerUid : (callerUid || userId);
+  const { userId, amount, termMonths, purpose, employmentOrBusinessDetails, annualIncomeOrRevenue, collateralDescription, fallbackUser, applicantName, applicantEmail, applicantPhone, permanentAccountNumber } = req.body || {};
+  const requestedUserId = typeof userId === 'string' ? userId.trim() : '';
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin =
+    requestedUserId && requestedUserId !== callerUid
+      ? await isAdminCheck(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
+      : false;
+
+  if (requestedUserId && requestedUserId !== callerUid && !isCallerAdmin) {
+    return res.status(403).json({ error: 'FORBIDDEN: You can only apply for a loan under your own account.' });
+  }
+
+  if (!amount) {
+    return res.status(400).json({ error: 'Loan amount is required.' });
+  }
+
+  const effectiveUserId = isCallerAdmin && requestedUserId ? requestedUserId : callerUid;
+  const fs = deps?.firestore || adminFirestore;
 
   // Check account freeze status before loan application
-  const userDocSnap = await adminFirestore.collection('users').doc(effectiveUserId).get();
+  const userDocSnap = await fs.collection('users').doc(effectiveUserId).get();
   const userData = userDocSnap.exists ? userDocSnap.data()! : {};
   if (userData.status === 'frozen') {
     return res.status(403).json({
@@ -5778,11 +6387,12 @@ app.post('/api/loans/apply', optionalFirebaseAuth, async (req: AuthenticatedRequ
   }
 
   // 1. Authoritative server-side check in Firestore
-  const outstandingCheck = await checkUserHasOutstandingLoan({
+  const checkOutstanding = deps?.checkOutstandingFn || checkUserHasOutstandingLoan;
+  const outstandingCheck = await checkOutstanding({
     userId: effectiveUserId,
     authUid: callerUid,
-    permanentAccountNumber,
-    email: applicantEmail,
+    permanentAccountNumber: isCallerAdmin ? permanentAccountNumber : (userData.permanentAccountNumber || db.users.get(effectiveUserId)?.permanentAccountNumber),
+    email: isCallerAdmin ? applicantEmail : (req.auth?.email || userData.email || db.users.get(effectiveUserId)?.email),
   });
 
   if (outstandingCheck.hasOutstanding) {
@@ -5802,9 +6412,9 @@ app.post('/api/loans/apply', optionalFirebaseAuth, async (req: AuthenticatedRequ
     fallbackUser: fallbackUser || {
       firstName: applicantName?.split(' ')[0] || 'Valued',
       lastName: applicantName?.split(' ').slice(1).join(' ') || 'Client',
-      email: applicantEmail,
+      email: applicantEmail || req.auth?.email,
       phone: applicantPhone,
-      permanentAccountNumber,
+      permanentAccountNumber: userData.permanentAccountNumber || permanentAccountNumber,
     },
   });
 
@@ -5813,7 +6423,7 @@ app.post('/api/loans/apply', optionalFirebaseAuth, async (req: AuthenticatedRequ
   // Persist newly created loan to Firestore so subsequent queries find it
   if (result.loan) {
     try {
-      await adminFirestore.collection('loans').doc(result.loan.id).set(result.loan, { merge: true });
+      await fs.collection('loans').doc(result.loan.id).set(result.loan, { merge: true });
     } catch (fsErr) {
       console.warn('Failed to persist loan to Firestore in server.ts:', fsErr);
     }
@@ -5847,8 +6457,12 @@ app.post('/api/loans/apply', optionalFirebaseAuth, async (req: AuthenticatedRequ
     });
   }
 
-  res.json(result);
-});
+  return res.json(result);
+}
+
+app.post('/api/loans/apply', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleApplyLoan(req, res)
+);
 
 app.post('/api/admin/loans/approve', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
   const { loanId, fallbackLoan, fallbackUser } = req.body;
@@ -5980,18 +6594,40 @@ app.post('/api/admin/loans/reject', requireAdminAuth, async (req: AuthenticatedR
   res.json({ success: true, loan: loanData });
 });
 
-app.post('/api/loans/repay', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const { loanId, amount, sourceAccountId, note, referenceNumber, fallbackLoan, fallbackUser } = req.body;
+export async function handleRepayLoan(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: LoanHandlerDeps
+) {
   const callerUid = req.auth?.uid;
-  const isCallerAdmin = await isCallerAdministrator(callerUid, req.auth?.email, req.auth);
-  const userId = (callerUid && !isCallerAdmin) ? callerUid : (req.auth?.uid || req.body.userId);
-
-  if (!loanId || !userId || !amount) {
-    return res.status(400).json({ error: 'loanId, userId, and repayment amount are required.' });
+  if (!callerUid) {
+    return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required.' });
   }
 
+  const { loanId, amount, sourceAccountId, note, referenceNumber, fallbackLoan, fallbackUser, userId: bodyUserId } = req.body || {};
+  const requestedUserId = typeof bodyUserId === 'string' ? bodyUserId.trim() : '';
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isCallerAdmin = await isAdminCheck(
+    callerUid,
+    req.auth?.email,
+    req.auth,
+    req.headers['x-admin-session'] as string | undefined
+  );
+
+  if (requestedUserId && requestedUserId !== callerUid && !isCallerAdmin) {
+    return res.status(403).json({ error: 'FORBIDDEN: You cannot make repayments on another customer\'s account.' });
+  }
+
+  const userId = isCallerAdmin && requestedUserId ? requestedUserId : callerUid;
+
+  if (!loanId || !amount) {
+    return res.status(400).json({ error: 'loanId and repayment amount are required.' });
+  }
+
+  const fs = deps?.firestore || adminFirestore;
+
   // Check account freeze status before loan repayment
-  const userDocSnap = await adminFirestore.collection('users').doc(userId).get();
+  const userDocSnap = await fs.collection('users').doc(userId).get();
   const userData = userDocSnap.exists ? userDocSnap.data()! : {};
   if (userData.status === 'frozen') {
     return res.status(403).json({
@@ -5999,8 +6635,21 @@ app.post('/api/loans/repay', optionalFirebaseAuth, async (req: AuthenticatedRequ
     });
   }
 
+  // Enforce explicit loan ownership check before running repayment transaction
+  if (!isCallerAdmin) {
+    const loanSnap = await fs.collection('loans').doc(loanId).get();
+    if (loanSnap.exists) {
+      const loanOwnerId = loanSnap.data()?.userId;
+      const callerAcc = userData.permanentAccountNumber || db.users.get(userId)?.permanentAccountNumber;
+      if (loanOwnerId && loanOwnerId !== userId && (!callerAcc || loanOwnerId !== callerAcc)) {
+        return res.status(403).json({ error: 'FORBIDDEN: You are not authorized to repay another customer\'s loan.' });
+      }
+    }
+  }
+
   try {
-    const result = await executeServerLoanRepayment({
+    const repayFn = deps?.repayFn || executeServerLoanRepayment;
+    const result = await repayFn({
       loanId,
       userId,
       amount: Number(amount),
@@ -6012,7 +6661,8 @@ app.post('/api/loans/repay', optionalFirebaseAuth, async (req: AuthenticatedRequ
     });
 
     if (!result.success) {
-      return res.status(400).json({ error: result.error });
+      const status = result.error?.includes('UNAUTHORIZED') ? 403 : 400;
+      return res.status(status).json({ error: result.error });
     }
 
     // Mirror to in-memory db for local synchronization
@@ -6031,9 +6681,13 @@ app.post('/api/loans/repay', optionalFirebaseAuth, async (req: AuthenticatedRequ
     return res.json(result);
   } catch (err: any) {
     console.error('[/api/loans/repay] Error:', err);
-    return res.status(500).json({ error: err?.message || 'Server error processing loan repayment.' });
+    return res.status(500).json({ error: 'Server error processing loan repayment.' });
   }
-});
+}
+
+app.post('/api/loans/repay', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleRepayLoan(req, res)
+);
 
 // --- SUPPORT CHAT LIVE PERSISTENCE ---
 app.get('/api/support/messages', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {

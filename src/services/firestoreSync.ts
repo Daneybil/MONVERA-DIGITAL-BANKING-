@@ -2182,13 +2182,27 @@ export const firestoreSync = {
 
   /**
    * Subscribe to ALL WhatsApp Live Chat messages across all customers (For Admin Dashboard)
-   * Combines real-time Firestore listener, initial authenticated backend fetch, and periodic polling fallback.
+   * Uses the real-time Firestore listener without background polling when healthy,
+   * falling back to visibility-aware server polling only when Firestore is unavailable or errors.
    */
   subscribeToAllChatMessages(
     onUpdate: (messages: ChatMessage[]) => void,
-    onError?: (errorMessage: string) => void
+    onError?: (errorMessage: string) => void,
+    options?: {
+      firestoreDb?: any;
+      onSnapshotFn?: (
+        ref: any,
+        onNext: (snap: any) => void,
+        onError: (error: any) => void
+      ) => () => void;
+      fetchBackendMessagesFn?: () => Promise<ChatMessage[] | null>;
+    }
   ): () => void {
     let isDisposed = false;
+    let pollInterval: number | undefined;
+    let isFallbackPollingActive = false;
+    let isPollingInFlight = false;
+    let waitingForVisible = false;
     const apiMsgMap = new Map<string, ChatMessage>();
     const firestoreMsgMap = new Map<string, ChatMessage>();
 
@@ -2243,8 +2257,30 @@ export const firestoreSync = {
     };
 
     const fetchFromBackendApi = async () => {
-      if (isDisposed || typeof window === 'undefined' || typeof fetch === 'undefined') return;
+      if (isDisposed || isPollingInFlight) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        waitingForVisible = true;
+        return;
+      }
+      if (!options?.fetchBackendMessagesFn && (typeof window === 'undefined' || typeof fetch === 'undefined')) {
+        return;
+      }
+
+      isPollingInFlight = true;
+      waitingForVisible = false;
       try {
+        if (options?.fetchBackendMessagesFn) {
+          const customMsgs = await options.fetchBackendMessagesFn();
+          if (Array.isArray(customMsgs) && !isDisposed) {
+            apiMsgMap.clear();
+            customMsgs.forEach((m: ChatMessage) => {
+              if (m && m.id) apiMsgMap.set(m.id, m);
+            });
+            mergeAndEmit();
+          }
+          return;
+        }
+
         const headers = await this._getSyncHeaders();
         delete headers['Content-Type'];
         const targetUrl = await this._resolveApiEndpoint('/api/support/messages');
@@ -2271,6 +2307,44 @@ export const firestoreSync = {
         if (firestoreMsgMap.size === 0) {
           onError?.('Network issue syncing customer support messages.');
         }
+      } finally {
+        isPollingInFlight = false;
+      }
+    };
+
+    const stopFallbackPolling = () => {
+      isFallbackPollingActive = false;
+      waitingForVisible = false;
+      if (pollInterval !== undefined) {
+        const clearFn = typeof window !== 'undefined' ? window.clearInterval.bind(window) : clearInterval;
+        clearFn(pollInterval);
+        pollInterval = undefined;
+      }
+    };
+
+    const startFallbackPolling = () => {
+      if (isDisposed || isFallbackPollingActive || pollInterval !== undefined) return;
+      isFallbackPollingActive = true;
+      void fetchFromBackendApi();
+      const setIntervalFn =
+        typeof window !== 'undefined' && typeof window.setInterval === 'function'
+          ? window.setInterval.bind(window)
+          : setInterval;
+      pollInterval = setIntervalFn(() => {
+        if (isDisposed || !isFallbackPollingActive) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          waitingForVisible = true;
+          return;
+        }
+        void fetchFromBackendApi();
+      }, 12000) as unknown as number;
+    };
+
+    const handleVisibilityChange = () => {
+      if (isDisposed || !isFallbackPollingActive) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible' && waitingForVisible) {
+        waitingForVisible = false;
+        void fetchFromBackendApi();
       }
     };
 
@@ -2282,26 +2356,32 @@ export const firestoreSync = {
       window.addEventListener('monvera_chat_update', handleLocalBroadcast);
       window.addEventListener('storage', handleLocalBroadcast);
     }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
-    // Immediate emission from local cache, initial authenticated backend retrieval, and 12s polling fallback
+    // Immediate emission from local cache only; Firestore onSnapshot handles live updates when healthy
     mergeAndEmit();
-    fetchFromBackendApi();
-    const pollInterval =
-      typeof window !== 'undefined'
-        ? window.setInterval(() => {
-            fetchFromBackendApi();
-          }, 12000)
-        : undefined;
 
     let unsubscribeFirestore: (() => void) | undefined;
-    if (db) {
+    const targetDb = options && 'firestoreDb' in options ? options.firestoreDb : db;
+    const subscribeFn = options?.onSnapshotFn || onSnapshot;
+
+    if (!targetDb) {
+      startFallbackPolling();
+    } else {
       try {
-        const msgCol = collection(db, 'support_messages');
-        unsubscribeFirestore = onSnapshot(
+        const msgCol =
+          typeof targetDb.collection === 'function'
+            ? targetDb.collection('support_messages')
+            : collection(targetDb, 'support_messages');
+        unsubscribeFirestore = subscribeFn(
           msgCol,
-          (snap) => {
+          (snap: any) => {
+            if (isDisposed) return;
+            stopFallbackPolling();
             firestoreMsgMap.clear();
-            snap.forEach((d) => {
+            snap.forEach((d: any) => {
               const m = d.data() as ChatMessage;
               const id = m?.id || d.id;
               if (id && m) {
@@ -2310,26 +2390,29 @@ export const firestoreSync = {
             });
             mergeAndEmit();
           },
-          (error) => {
+          (error: any) => {
+            if (isDisposed) return;
             console.warn('[Firestore all chat messages subscription note]:', error);
             onError?.('Real-time chat listener paused; using server polling fallback.');
-            fetchFromBackendApi();
+            startFallbackPolling();
           }
         );
       } catch (err) {
         console.warn('[Firestore] Error subscribing to all chat messages:', err);
         onError?.('Real-time chat listener unavailable; using server polling fallback.');
+        startFallbackPolling();
       }
     }
 
     return () => {
       isDisposed = true;
-      if (pollInterval !== undefined && typeof window !== 'undefined') {
-        window.clearInterval(pollInterval);
-      }
+      stopFallbackPolling();
       if (typeof window !== 'undefined') {
         window.removeEventListener('monvera_chat_update', handleLocalBroadcast);
         window.removeEventListener('storage', handleLocalBroadcast);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
       if (typeof unsubscribeFirestore === 'function') unsubscribeFirestore();
     };

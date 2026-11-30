@@ -84,7 +84,7 @@ export const AccountsView: React.FC = () => {
           </p>
         </div>
         <button
-          onClick={() => refreshBalance()}
+          onClick={() => refreshBalance({ userInitiated: true })}
           className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-black transition-colors cursor-pointer shadow-xs"
         >
           Refresh Balances
@@ -203,7 +203,7 @@ export const AccountsView: React.FC = () => {
             </span>
           </div>
           <button
-            onClick={() => refreshBalance()}
+            onClick={() => refreshBalance({ userInitiated: true })}
             className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold transition-colors cursor-pointer"
           >
             Retry Sync

@@ -45,7 +45,7 @@ export const AdminLoginForm: React.FC<AdminLoginFormProps> = ({ onCancel, onSucc
 
     if (!cleanEmail.includes('@')) {
       setErrorCode('INVALID_INPUT');
-      setErrorMessage('Please enter a valid email format (e.g. admin@monvera.com).');
+      setErrorMessage('Please enter a valid administrator email address.');
       return;
     }
 
@@ -84,21 +84,21 @@ export const AdminLoginForm: React.FC<AdminLoginFormProps> = ({ onCancel, onSucc
         return {
           title: 'Administrator Identity Not Recognized',
           description: errorMessage,
-          hint: 'The email address entered is not configured in the server environment (ADMIN_EMAIL or ADMIN_EMAILS). Please ensure you are using the authorized executive address.',
+          hint: 'Please ensure you are signing in with an authorized Monvera executive account.',
           badge: 'Identity Mismatch',
         };
       case 'INVALID_CREDENTIALS':
         return {
           title: 'Invalid Administrator Credentials',
           description: errorMessage,
-          hint: 'The password entered does not match the master administrator secret (ADMIN_PASSWORD) configured on the Railway banking backend.',
+          hint: 'The password entered could not be verified. Please check your credentials and try again.',
           badge: 'Authentication Failed',
         };
       case 'CONFIG_UNAVAILABLE':
         return {
           title: 'Required Server Configuration Unavailable',
           description: errorMessage,
-          hint: 'The backend server is missing required administrator environment variables or Firebase Admin service account keys. Check Railway environment settings.',
+          hint: 'Administrator authentication service configuration is currently unavailable.',
           badge: 'Server Config Notice',
         };
       case 'NETWORK_FAILURE':
@@ -221,7 +221,7 @@ export const AdminLoginForm: React.FC<AdminLoginFormProps> = ({ onCancel, onSucc
                 autoComplete="username"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="admin@monvera.com"
+                placeholder="executive@monvera.example"
                 disabled={isSubmitting}
                 className="w-full pl-10 pr-4 py-3 bg-slate-950/80 border border-slate-700/80 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-400/40 focus:border-amber-400 transition-all font-mono"
                 required

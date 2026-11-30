@@ -138,6 +138,7 @@ export interface BalanceMetricsFetchResult {
   httpStatus?: number;
   backendCode?: string;
   message?: string;
+  profileExists?: boolean;
 }
 
 let inflightAdminVerifyPromise: Promise<AdminSessionVerificationResult> | null = null;
@@ -950,7 +951,12 @@ export async function sendInternalTransferWithAuthRetry(
 export const api = {
   async getUsers(): Promise<{ users: UserProfile[] }> {
     try {
-      const res = await fetch('/api/auth/users');
+      if (!auth?.currentUser || !getAdminSessionToken()) {
+        return { users: [] };
+      }
+      const headers = await getAuthHeaders();
+      const res = await fetch('/api/auth/users', { headers });
+      if (!res.ok) return { users: [] };
       return await parseJsonResponse(res, { users: [] });
     } catch {
       return { users: [] };
@@ -959,7 +965,14 @@ export const api = {
 
   async getCurrentUser(userId?: string): Promise<{ user: UserProfile; balanceMetrics: BalanceMetrics }> {
     try {
-      const res = await fetch(`/api/auth/me?userId=${encodeURIComponent(userId || '')}`);
+      if (!auth?.currentUser) {
+        return { user: null as any, balanceMetrics: null as any };
+      }
+      const headers = await getAuthHeaders();
+      const res = await fetch(`/api/auth/me?userId=${encodeURIComponent(userId || '')}`, { headers });
+      if (!res.ok) {
+        return { user: null as any, balanceMetrics: null as any };
+      }
       return await parseJsonResponse(res, { user: null as any, balanceMetrics: null as any });
     } catch {
       return { user: null as any, balanceMetrics: null as any };
@@ -979,36 +992,83 @@ export const api = {
     }
   },
 
-  async register(data: {
-    id?: string;
-    uid?: string;
-    firstName: string;
-    lastName: string;
-    email: string;
-    phone?: string;
-    dateOfBirth?: string;
-    country?: string;
-    maritalStatus?: string;
-    address?: string;
-    taxId?: string;
-    password?: string;
-    isBusiness?: boolean;
-    businessName?: string;
-    permanentAccountNumber?: string;
-    kycStatus?: KycStatus;
-    kycDocumentType?: string;
-    kycDocumentNumber?: string;
-    kycVerifiedAt?: string;
-  }): Promise<{ success: boolean; user?: UserProfile; balanceMetrics?: BalanceMetrics; error?: string }> {
+  async register(
+    data: {
+      id?: string;
+      uid?: string;
+      firstName: string;
+      lastName: string;
+      email: string;
+      phone?: string;
+      dateOfBirth?: string;
+      country?: string;
+      maritalStatus?: string;
+      address?: string;
+      taxId?: string;
+      password?: string;
+      isBusiness?: boolean;
+      businessName?: string;
+      permanentAccountNumber?: string;
+      kycStatus?: KycStatus;
+      kycDocumentType?: string;
+      kycDocumentNumber?: string;
+      kycVerifiedAt?: string;
+      recovery?: boolean;
+    },
+    options?: {
+      fetchFn?: (endpoint: string, init?: RequestInit) => Promise<Response>;
+      getAuthHeadersFn?: (forceRefresh?: boolean) => Promise<Record<string, string>>;
+      hasAuthenticatedUserFn?: () => boolean;
+    }
+  ): Promise<{
+    success: boolean;
+    user?: UserProfile;
+    balanceMetrics?: BalanceMetrics;
+    error?: string;
+    code?: string;
+    isBackendUnavailable?: boolean;
+    isHtmlResponse?: boolean;
+    rawStatus?: number;
+  }> {
     try {
-      const res = await fetch('/api/auth/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
+      const res = await fetchWithFreshAuthRetry(
+        '/api/auth/register',
+        options?.getAuthHeadersFn || getCustomerAuthHeaders,
+        {
+          method: 'POST',
+          body: JSON.stringify(data),
+        },
+        {
+          fetchFn: options?.fetchFn || fetchWithSameOriginFallback,
+          hasAuthenticatedUser: options?.hasAuthenticatedUserFn,
+        }
+      );
+
+      const parsed = await parseJsonResponse<{
+        success: boolean;
+        user?: UserProfile;
+        balanceMetrics?: BalanceMetrics;
+        error?: string;
+        code?: string;
+      }>(res, {
+        success: false,
+        error: 'Failed to provision banking ledger.',
       });
-      return await parseJsonResponse(res, { success: true });
-    } catch {
-      return { success: true };
+
+      if (!res.ok || parsed.isBackendUnavailable || parsed.isHtmlResponse || parsed.success !== true) {
+        return {
+          ...parsed,
+          success: false,
+          error: parsed.error || `Account ledger provisioning failed (HTTP ${res.status}).`,
+        };
+      }
+
+      return parsed;
+    } catch (err: any) {
+      return {
+        success: false,
+        error: formatApiNetworkError(err, 'initialize your banking account'),
+      };
     }
   },
 
@@ -1017,35 +1077,38 @@ export const api = {
     currentPassword?: string;
     newPassword: string;
   }): Promise<{ success: boolean; error?: string; message?: string }> {
+    const authHeaders = await getAuthHeaders();
     const res = await fetch('/api/auth/change-password', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify(data),
     });
-    return res.json();
+    return parseJsonResponse(res, { success: false, error: 'Failed to change password.' });
   },
 
   async resetPassword(data: {
     emailOrAccount: string;
   }): Promise<{ success: boolean; error?: string; message?: string }> {
+    const authHeaders = await getAuthHeaders();
     const res = await fetch('/api/auth/reset-password', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify(data),
     });
-    return res.json();
+    return parseJsonResponse(res, { success: false, error: 'Failed to reset password.' });
   },
 
   async updateAvatar(data: {
     userId: string;
     avatarUrl: string;
   }): Promise<{ success: boolean; user?: UserProfile; error?: string }> {
+    const authHeaders = await getAuthHeaders();
     const res = await fetch('/api/auth/update-avatar', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify(data),
     });
-    return res.json();
+    return parseJsonResponse(res, { success: false, error: 'Failed to update avatar.' });
   },
 
   async updateUserProfile(data: {
@@ -1309,7 +1372,7 @@ export const api = {
           };
         }
 
-        const errPayload = await parseJsonResponse<{ code?: string; error?: string }>(res, {});
+        const errPayload = await parseJsonResponse<{ code?: string; error?: string; profileExists?: boolean }>(res, {});
         const backendCode = typeof errPayload?.code === 'string' ? errPayload.code.trim() : undefined;
         const rawErr = String(errPayload?.error || '').toLowerCase();
 
@@ -1342,6 +1405,7 @@ export const api = {
             category: 'ACCOUNT_NOT_FOUND',
             httpStatus: res.status,
             backendCode: backendCode || 'ACCOUNT_NOT_FOUND',
+            profileExists: typeof errPayload?.profileExists === 'boolean' ? errPayload.profileExists : undefined,
             message: 'Account ledger record is pending provisioning — displaying saved balance if available.',
           };
         }
@@ -2044,7 +2108,10 @@ export const api = {
 
     // 2. Fetch backend earnings and server investments if available
     try {
-      const res = await fetch(`/api/investments?userId=${encodeURIComponent(userId)}`);
+      const authHeaders = await getAuthHeaders();
+      const res = await fetch(`/api/investments?userId=${encodeURIComponent(userId)}`, {
+        headers: authHeaders,
+      });
       const backendData = await parseJsonResponse(res, {
         investments: [],
         earnings: [],
@@ -2529,7 +2596,11 @@ export const api = {
 
   async getSessions(userId: string): Promise<{ sessions: SessionInfo[] }> {
     try {
-      const res = await fetch(`/api/security/sessions?userId=${encodeURIComponent(userId)}`);
+      const authHeaders = await getAuthHeaders();
+      const res = await fetch(`/api/security/sessions?userId=${encodeURIComponent(userId)}`, {
+        headers: authHeaders,
+      });
+      if (!res.ok) return { sessions: [] };
       return await parseJsonResponse(res, { sessions: [] });
     } catch {
       return { sessions: [] };
@@ -2538,9 +2609,10 @@ export const api = {
 
   async terminateSession(id: string, userId: string): Promise<{ success: boolean; sessions: SessionInfo[] }> {
     try {
+      const authHeaders = await getAuthHeaders();
       const res = await fetch(`/api/security/sessions/${encodeURIComponent(id)}/terminate`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ userId }),
       });
       return await parseJsonResponse(res, { success: false, sessions: [] });
@@ -3583,7 +3655,10 @@ export const api = {
 
       let serverVolume = 0;
       try {
-        const res = await fetch(`/api/loans/eligibility?userId=${encodeURIComponent(userId)}&volume=${calculatedVolume}`);
+        const authHeaders = await getAuthHeaders();
+        const res = await fetch(`/api/loans/eligibility?userId=${encodeURIComponent(userId)}&volume=${calculatedVolume}`, {
+          headers: authHeaders,
+        });
         const serverData = await parseJsonResponse<any>(res, null);
         if (serverData && typeof serverData.volume === 'number') {
           serverVolume = serverData.volume;
