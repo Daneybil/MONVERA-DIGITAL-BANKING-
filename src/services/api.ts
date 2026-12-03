@@ -1643,6 +1643,8 @@ export const api = {
         transaction?: Transaction;
         balanceMetrics?: BalanceMetrics;
         recipientBalanceMetrics?: BalanceMetrics;
+        senderNotification?: NotificationItem;
+        notificationWarning?: string;
         error?: string;
       }>(response, { success: false, error: 'Transfer failed' });
 
@@ -1671,6 +1673,13 @@ export const api = {
               detail: { userId: effectiveSenderUid, transaction: finalTx },
             })
           );
+          if (parsed.senderNotification) {
+            window.dispatchEvent(
+              new CustomEvent('monvera_notification_created', {
+                detail: { userId: effectiveSenderUid, notification: parsed.senderNotification },
+              })
+            );
+          }
         } catch {}
       }
 
@@ -1678,6 +1687,8 @@ export const api = {
         success: true,
         transaction: finalTx,
         balanceMetrics: updatedSenderMetrics,
+        ...(parsed.senderNotification ? { senderNotification: parsed.senderNotification } : {}),
+        ...(parsed.notificationWarning ? { notificationWarning: parsed.notificationWarning } : {}),
       };
     } catch (err: any) {
       return {

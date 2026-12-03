@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { WORLD_COUNTRIES, CountryOption } from '../../data/countries';
+import { WORLD_COUNTRIES, CountryOption, matchCountryNameOrCode } from '../../data/countries';
 import { Search, ChevronDown, Check, Globe } from 'lucide-react';
 
 interface CountrySelectorProps {
@@ -30,21 +30,21 @@ export const CountrySelector: React.FC<CountrySelectorProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const dropdownRef = useRef<HTMLDivElement>(null);
 
-  // Match selected country
-  const selectedCountry = value
-    ? WORLD_COUNTRIES.find(
-        (c) =>
-          c.name.toLowerCase() === value.toLowerCase() ||
-          c.code.toLowerCase() === value.toLowerCase()
-      )
-    : null;
+  // Match selected country (supports ISO code, display name, and known aliases)
+  const trimmedValue = value ? value.trim() : '';
+  const selectedCountry = trimmedValue ? matchCountryNameOrCode(trimmedValue) : null;
+
+  const normalizeSearch = (text: string) =>
+    text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
   // Filter countries based on search
+  const trimmedSearch = searchQuery.trim();
+  const normalizedQuery = normalizeSearch(trimmedSearch);
   const filteredCountries = WORLD_COUNTRIES.filter(
     (c) =>
-      c.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      c.code.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      c.dialCode.includes(searchQuery)
+      normalizeSearch(c.name).includes(normalizedQuery) ||
+      c.code.toLowerCase().includes(normalizedQuery) ||
+      c.dialCode.includes(trimmedSearch)
   );
 
   const popularCountries = WORLD_COUNTRIES.filter((c) =>
@@ -93,6 +93,11 @@ export const CountrySelector: React.FC<CountrySelectorProps> = ({
                 </span>
               )}
             </>
+          ) : trimmedValue ? (
+            <>
+              <Globe className="w-5 h-5 text-slate-500 shrink-0" />
+              <span className="font-semibold text-sm text-slate-900 truncate">{trimmedValue}</span>
+            </>
           ) : (
             <>
               <Globe className="w-5 h-5 text-slate-400 shrink-0" />
@@ -128,7 +133,7 @@ export const CountrySelector: React.FC<CountrySelectorProps> = ({
           {/* Country List */}
           <div className="overflow-y-auto divide-y divide-slate-100 p-1 flex-1">
             {/* Show Popular section if not searching */}
-            {!searchQuery && (
+            {!trimmedSearch && (
               <div className="pb-2">
                 <div className="px-3 pt-2 pb-1 text-[11px] font-bold text-slate-400 uppercase tracking-wider font-mono">
                   Popular Countries

@@ -29,6 +29,8 @@ import {
   readPendingNotificationNavTarget,
   clearPendingNotificationNavTarget,
   sanitizePushActionView,
+  sanitizePushActionModal,
+  sanitizePushActionSection,
 } from '../utils/pushNotificationPayload';
 import { UserProfile, NotificationItem } from '../types';
 import {
@@ -921,9 +923,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const navigateToNotificationTarget = useCallback(
     (rawTarget: Partial<NotificationNavTarget>) => {
       const targetView = sanitizePushActionView(rawTarget?.actionView, 'transactions');
+      const targetModal = sanitizePushActionModal(rawTarget?.actionModal);
+      const targetSection = sanitizePushActionSection(rawTarget?.actionSection);
       const normalizedTarget: NotificationNavTarget = {
         notificationId: rawTarget?.notificationId,
         actionView: targetView,
+        ...(targetModal ? { actionModal: targetModal } : {}),
+        ...(targetSection ? { actionSection: targetSection } : {}),
         actionRecordId: rawTarget?.actionRecordId || rawTarget?.referenceNumber,
         referenceNumber: rawTarget?.referenceNumber || rawTarget?.actionRecordId,
         url: rawTarget?.url,
@@ -938,7 +944,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
 
-      setActiveModal(null);
+      setActiveModal(targetModal ?? null);
       setCurrentView(targetView);
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('monvera_notification_navigate', { detail: normalizedTarget }));
@@ -1277,7 +1283,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setLastUpdateTimestamp(Date.now());
       },
       currentUserRef.current?.permanentAccountNumber,
-      currentUserRef.current?.email
+      currentUserRef.current?.email,
+      () => {
+        if (hasActiveNotifsListenerRef.current === targetNotifUid) {
+          hasActiveNotifsListenerRef.current = null;
+        }
+      },
+      () => {
+        hasActiveNotifsListenerRef.current = targetNotifUid;
+      }
     );
 
     // 5. Perform initial once-per-session check for pending withdrawal reversals (preserves reversal processing without re-running on profile updates)
@@ -1425,17 +1439,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     };
 
+    const upsertIncomingNotification = (incoming: NotificationItem) => {
+      setNotifications((prev) => {
+        const merged = new Map<string, NotificationItem>();
+        prev.forEach((n) => merged.set(n.id, n));
+        const existing = merged.get(incoming.id);
+        merged.set(incoming.id, {
+          ...incoming,
+          read: Boolean(incoming.read || existing?.read),
+          createdAt: existing?.createdAt || incoming.createdAt,
+        });
+        return Array.from(merged.values()).sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+      });
+      setLastUpdateTimestamp(Date.now());
+    };
+
     const handleNotificationCreated = (e: any) => {
       const detail = e.detail;
       if (!detail) return;
       if (isTargetUser(detail)) {
         if (detail.notification) {
-          setNotifications((prev) => {
-            const exists = prev.some((n) => n.id === detail.notification.id);
-            if (exists) return prev;
-            return [detail.notification, ...prev];
-          });
-          setLastUpdateTimestamp(Date.now());
+          upsertIncomingNotification(detail.notification);
         } else {
           refreshNotificationsRef.current();
         }
@@ -1457,18 +1483,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             refreshBalanceRef.current();
           }
           if (data.notification) {
-            setNotifications((prev) => {
-              const exists = prev.some((n) => n.id === data.notification.id);
-              if (exists) return prev;
-              return [data.notification, ...prev];
-            });
-            setLastUpdateTimestamp(Date.now());
+            upsertIncomingNotification(data.notification);
           } else {
             refreshNotificationsRef.current();
           }
         }
       };
     } catch {}
+
+    const handlePushStatusUpdated = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (
+        detail?.userId === targetNotifUid &&
+        detail?.status === 'granted' &&
+        detail?.token
+      ) {
+        syncedPushUidRef.current = targetNotifUid;
+      }
+    };
 
     const handleOnlineRecovery = () => {
       handlePushRetryTrigger();
@@ -1486,6 +1518,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     window.addEventListener('monvera_kyc_status_updated', handleKycStatusUpdated);
     window.addEventListener('monvera_balance_updated', handleBalanceUpdated);
     window.addEventListener('monvera_notification_created', handleNotificationCreated);
+    window.addEventListener('monvera_push_status_updated', handlePushStatusUpdated);
     window.addEventListener('storage', handleStorageEvent);
     window.addEventListener('online', handleOnlineRecovery);
     document.addEventListener('visibilitychange', handlePushRetryTrigger);
@@ -1509,6 +1542,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       window.removeEventListener('monvera_kyc_status_updated', handleKycStatusUpdated);
       window.removeEventListener('monvera_balance_updated', handleBalanceUpdated);
       window.removeEventListener('monvera_notification_created', handleNotificationCreated);
+      window.removeEventListener('monvera_push_status_updated', handlePushStatusUpdated);
       window.removeEventListener('storage', handleStorageEvent);
       window.removeEventListener('online', handleOnlineRecovery);
       document.removeEventListener('visibilitychange', handlePushRetryTrigger);
@@ -2078,21 +2112,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (isUserAdmin || checkIsAdminPath() || options?.isAdminLoginFlow) {
         setCurrentView('admin');
+        setActiveModal(null);
       } else {
         const pendingNav = pendingUrlDeepLinkRef.current || readPendingNotificationNavTarget();
         if (pendingNav) {
           savePendingNotificationNavTarget(pendingNav);
           pendingUrlDeepLinkRef.current = null;
           setCurrentView(pendingNav.actionView);
+          setActiveModal(sanitizePushActionModal(pendingNav.actionModal) ?? null);
           cleanDeepLinkQueryParams();
           if (typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('monvera_notification_navigate', { detail: pendingNav }));
           }
         } else {
           setCurrentView('dashboard');
+          setActiveModal(null);
         }
       }
-      setActiveModal(null);
       return { ...finalUser, _adminVerification: adminVerification };
     } finally {
       setTimeout(() => {

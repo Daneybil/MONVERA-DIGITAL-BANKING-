@@ -137,6 +137,8 @@ export interface MaskedNotificationOutboxPayload {
   description?: string;
   direction?: 'DEBIT' | 'CREDIT' | 'INFO';
   actionUrl?: string;
+  actionModal?: 'withdraw' | 'deposit' | 'send' | 'invest' | 'receive';
+  actionSection?: string;
   amount?: number;
   currency?: string;
   senderName?: string;
@@ -311,6 +313,24 @@ export function sanitizeAndValidateOutboxPayload(
   }
   if (rawPayload.actionUrl !== undefined) {
     out.actionUrl = sanitizeRelativeUrl(String(rawPayload.actionUrl));
+  }
+  if (rawPayload.actionModal !== undefined) {
+    const cleanModal = String(rawPayload.actionModal).trim().toLowerCase();
+    if (
+      cleanModal === 'withdraw' ||
+      cleanModal === 'deposit' ||
+      cleanModal === 'send' ||
+      cleanModal === 'invest' ||
+      cleanModal === 'receive'
+    ) {
+      out.actionModal = cleanModal;
+    }
+  }
+  if (rawPayload.actionSection !== undefined) {
+    const cleanSection = String(rawPayload.actionSection).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (cleanSection && cleanSection.length <= 40) {
+      out.actionSection = cleanSection;
+    }
   }
   if (rawPayload.amount !== undefined) {
     const amt = Number(rawPayload.amount);
@@ -1207,6 +1227,8 @@ export function buildDispatchEventFromOutboxRecord(
     description: record.payload.description,
     direction: record.payload.direction,
     actionUrl: record.payload.actionUrl,
+    ...(record.payload.actionModal ? { actionModal: record.payload.actionModal } : {}),
+    ...(record.payload.actionSection ? { actionSection: record.payload.actionSection } : {}),
     amount: record.payload.amount,
     currency: record.payload.currency,
     senderName: record.payload.senderName,

@@ -263,10 +263,12 @@ export const SendMoneyModal: React.FC = () => {
         });
 
         if (res.success && res.transaction) {
-          // Authoritative balanceMetrics is already dispatched synchronously by api.sendMonveraTransfer,
-          // and live Firestore onSnapshot listeners update balances and notifications automatically.
+          // Authoritative balanceMetrics and senderNotification are already dispatched synchronously
+          // by api.sendMonveraTransfer; refreshNotifications ensures immediate drawer sync even if
+          // the Firestore listener has not pushed the snapshot yet.
           setCompletedTx(res.transaction);
           setStep('SUCCESS');
+          await refreshNotifications().catch(() => {});
           try {
             confetti({
               particleCount: 80,

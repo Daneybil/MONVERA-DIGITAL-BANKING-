@@ -617,8 +617,25 @@ export class NotificationOutboxWorker {
         summary.dispatchedCount++;
       } else if (evaluated.nextStatus === 'DEAD_LETTER') {
         summary.deadLetteredCount++;
+        console.warn('[OutboxWorker] Record transitioned to DEAD_LETTER:', {
+          id: claimedRecord.id,
+          userId: claimedRecord.userId,
+          dispatchType: claimedRecord.dispatchType,
+          attemptCount: claimedRecord.attemptCount + 1,
+          pushStatus: evaluated.pushStatus,
+          lastError: evaluated.lastError,
+        });
       } else if (evaluated.nextStatus === 'FAILED_RETRYABLE') {
         summary.retryScheduledCount++;
+        console.warn('[OutboxWorker] Record scheduled for retry:', {
+          id: claimedRecord.id,
+          userId: claimedRecord.userId,
+          dispatchType: claimedRecord.dispatchType,
+          attemptCount: claimedRecord.attemptCount + 1,
+          pushStatus: evaluated.pushStatus,
+          nextAttemptAt: evaluated.nextAttemptAt,
+          lastError: evaluated.lastError,
+        });
       }
     }
   }

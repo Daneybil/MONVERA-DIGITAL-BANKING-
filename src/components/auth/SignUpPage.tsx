@@ -1,8 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { MonveraLogo } from '../common/MonveraLogo';
 import { CountrySelector } from '../common/CountrySelector';
-import { CountryOption, findCountry } from '../../data/countries';
+import { CountryOption } from '../../data/countries';
 import { LanguageSelector } from '../common/LanguageSelector';
 import {
   User,
@@ -44,7 +44,7 @@ export const SignUpPage: React.FC<SignUpPageProps> = ({
   const [phoneNumber, setPhoneNumber] = useState('');
   const [dateOfBirth, setDateOfBirth] = useState('');
   const [address, setAddress] = useState('');
-  const [selectedCountry, setSelectedCountry] = useState<CountryOption>(findCountry('United States'));
+  const [selectedCountry, setSelectedCountry] = useState<CountryOption | null>(null);
   const [maritalStatus, setMaritalStatus] = useState('');
   const [age, setAge] = useState('');
   const [password, setPassword] = useState('');
@@ -77,11 +77,30 @@ export const SignUpPage: React.FC<SignUpPageProps> = ({
     }
   };
 
+  const lastAutoPrefillRef = useRef<string | null>(null);
+  const isPhoneManuallyEditedRef = useRef(false);
+
+  const handlePhoneChange = (nextPhone: string) => {
+    setPhoneNumber(nextPhone);
+    if (nextPhone.trim().length === 0) {
+      isPhoneManuallyEditedRef.current = false;
+      lastAutoPrefillRef.current = null;
+    } else {
+      isPhoneManuallyEditedRef.current = true;
+    }
+  };
+
   const handleCountryChange = (country: CountryOption) => {
     setSelectedCountry(country);
-    // If phone number is empty, we can prefill dial code
-    if (!phoneNumber) {
-      setPhoneNumber(`${country.dialCode} `);
+    const isUntouchedPrefill =
+      !isPhoneManuallyEditedRef.current &&
+      (phoneNumber === '' ||
+        (lastAutoPrefillRef.current !== null && phoneNumber === lastAutoPrefillRef.current));
+
+    if (isUntouchedPrefill) {
+      const nextPrefill = `${country.dialCode} `;
+      lastAutoPrefillRef.current = nextPrefill;
+      setPhoneNumber(nextPrefill);
     }
   };
 
@@ -160,7 +179,7 @@ export const SignUpPage: React.FC<SignUpPageProps> = ({
     return (
       <div
         id="monvera-signup-modal-card"
-        className="w-full bg-white rounded-[28px] sm:rounded-[36px] p-6 sm:p-8 shadow-2xl border border-slate-200 relative overflow-hidden"
+        className="w-full bg-white rounded-[28px] sm:rounded-[36px] p-6 sm:p-8 shadow-2xl border border-slate-200 relative overflow-visible"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header with Close */}
@@ -277,6 +296,17 @@ export const SignUpPage: React.FC<SignUpPageProps> = ({
             </div>
 
             <div>
+              <CountrySelector
+                id="signup-country-selector-modal"
+                value={selectedCountry?.name || ''}
+                onChange={handleCountryChange}
+                label="Country"
+                required={true}
+                placeholder="Select your country"
+              />
+            </div>
+
+            <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 Phone Number <span className="text-red-500">*</span>
               </label>
@@ -287,7 +317,7 @@ export const SignUpPage: React.FC<SignUpPageProps> = ({
                 value={phoneNumber}
                 onClick={(e) => e.stopPropagation()}
                 onFocus={(e) => e.stopPropagation()}
-                onChange={(e) => setPhoneNumber(e.target.value)}
+                onChange={(e) => handlePhoneChange(e.target.value)}
                 placeholder="+1 (555) 000-0000"
                 className="w-full px-3.5 py-2.5 text-sm font-medium text-slate-900 bg-slate-50 border border-slate-200 focus:border-slate-800 rounded-xl focus:outline-hidden"
               />
@@ -450,7 +480,7 @@ export const SignUpPage: React.FC<SignUpPageProps> = ({
       <main className="relative z-10 flex-1 flex flex-col items-center justify-center py-2 sm:py-4">
         <div
           id="signup-card-container"
-          className="w-full max-w-4xl bg-white rounded-[28px] sm:rounded-[36px] p-6 sm:p-10 lg:p-12 shadow-2xl border border-slate-200/80 relative overflow-hidden"
+          className="w-full max-w-4xl bg-white rounded-[28px] sm:rounded-[36px] p-6 sm:p-10 lg:p-12 shadow-2xl border border-slate-200/80 relative overflow-visible"
         >
           {/* Desktop & Mobile Quick Switcher Bar */}
           <div className="flex rounded-2xl bg-slate-100 p-1.5 mb-6 max-w-sm mx-auto border border-slate-200 shadow-inner">
@@ -568,7 +598,7 @@ export const SignUpPage: React.FC<SignUpPageProps> = ({
                       required
                       id="signup-phone"
                       value={phoneNumber}
-                      onChange={(e) => setPhoneNumber(e.target.value)}
+                      onChange={(e) => handlePhoneChange(e.target.value)}
                       placeholder="Enter your phone number"
                       className="w-full pl-11 pr-4 py-3 sm:py-3.5 text-sm font-medium text-slate-900 bg-slate-50/70 hover:bg-slate-50 focus:bg-white border border-slate-200 focus:border-slate-800 rounded-xl focus:outline-hidden transition-all shadow-2xs placeholder:text-slate-400"
                     />

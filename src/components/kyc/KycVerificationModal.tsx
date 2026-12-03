@@ -48,7 +48,7 @@ const getInitialKycValues = (user: any) => {
     (user?.firstName && user?.lastName ? `${user.firstName} ${user.lastName}`.trim() : (user?.firstName || ''));
   return {
     fullName: rawFullName,
-    country: user?.kycCountry || user?.country || 'United States',
+    country: user?.kycCountry || user?.country || '',
     phone: user?.kycPhone || user?.phone || '',
     email: user?.kycEmail || user?.email || '',
     dateOfBirth: user?.kycDateOfBirth || user?.dateOfBirth || '1990-01-01',
@@ -161,8 +161,14 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({ isOp
 
   const isVerified = currentUser.kycStatus === 'verified';
   const isPending = currentUser.kycStatus === 'pending' || submittedSuccess;
+  const normalizedCountry = country.trim().toLowerCase().replace(/\s+/g, ' ');
   const isUnitedStates =
-    country.toLowerCase().includes('united states') || country.toUpperCase() === 'US' || country.toUpperCase() === 'USA';
+    normalizedCountry === 'united states' ||
+    normalizedCountry === 'united states of america' ||
+    normalizedCountry === 'us' ||
+    normalizedCountry === 'usa' ||
+    normalizedCountry === 'u.s.' ||
+    normalizedCountry === 'u.s.a.';
 
   const itemReviews = currentUser.kycItemReviews || {};
   const isResubmissionMode =

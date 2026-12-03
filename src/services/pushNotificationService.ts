@@ -29,6 +29,7 @@ export interface PushNotificationServiceDeps {
   initMessagingFn?: () => Messaging | null;
   isProdFn?: () => boolean;
   swActivationTimeoutMs?: number;
+  osRecoveryRetryDelayMs?: number;
 }
 
 export class PushNotificationService {
@@ -50,13 +51,26 @@ export class PushNotificationService {
     { title: string; options: NotificationOptions; enqueuedAt: number }
   >();
   private osRecoveryInFlight = false;
+  private pendingOsRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingOsRetryAttempts = 0;
   private deps: PushNotificationServiceDeps;
   private static readonly SW_ACTIVATION_TIMEOUT_MS = 12000;
   private static readonly PUSH_UNREGISTER_TIMEOUT_MS = 3000;
   private static readonly PENDING_OS_NOTIFICATION_TTL_MS = 5 * 60_000;
+  private static readonly PENDING_OS_NOTIFICATIONS_STORAGE_KEY = 'monvera_pending_os_notifications';
+  private static readonly MAX_PENDING_OS_RECOVERY_RETRIES = 3;
+  private static readonly PENDING_OS_RECOVERY_RETRY_DELAY_MS = 1500;
 
   constructor(deps: PushNotificationServiceDeps = {}) {
     this.deps = deps;
+    this.hydratePendingOsNotifications();
+    if (
+      typeof window !== 'undefined' &&
+      this.pendingOsNotifications.size > 0 &&
+      this.getBrowserNotificationPermission() === 'granted'
+    ) {
+      this.schedulePendingOsNotificationRecovery();
+    }
   }
 
   private isProdEnv(): boolean {
@@ -749,6 +763,15 @@ export class PushNotificationService {
         if (this.pendingTokenSyncUserId === userId) {
           this.pendingTokenSyncUserId = null;
         }
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          try {
+            window.dispatchEvent(
+              new CustomEvent('monvera_push_status_updated', {
+                detail: { userId, status: 'granted', token },
+              })
+            );
+          } catch {}
+        }
         console.log('[Push] Token registered via authenticated push service for user:', userId);
         return true;
       }
@@ -777,6 +800,12 @@ export class PushNotificationService {
     this.registeredUserId = null;
     this.pendingTokenSyncUserId = null;
     this.pendingOsNotifications.clear();
+    this.pendingOsRetryAttempts = 0;
+    if (this.pendingOsRetryTimer) {
+      clearTimeout(this.pendingOsRetryTimer);
+      this.pendingOsRetryTimer = null;
+    }
+    this.persistPendingOsNotifications();
 
     if (!this.getCurrentAuthUid()) return;
 
@@ -902,9 +931,72 @@ export class PushNotificationService {
     return false;
   }
 
+  private persistPendingOsNotifications(): void {
+    try {
+      if (typeof window === 'undefined' || !window.sessionStorage) return;
+      if (this.pendingOsNotifications.size === 0) {
+        window.sessionStorage.removeItem(PushNotificationService.PENDING_OS_NOTIFICATIONS_STORAGE_KEY);
+        return;
+      }
+      const now = Date.now();
+      const serializable: Array<{
+        key: string;
+        title: string;
+        options: NotificationOptions;
+        enqueuedAt: number;
+      }> = [];
+      for (const [key, item] of this.pendingOsNotifications.entries()) {
+        if (now - item.enqueuedAt <= PushNotificationService.PENDING_OS_NOTIFICATION_TTL_MS) {
+          serializable.push({ key, title: item.title, options: item.options, enqueuedAt: item.enqueuedAt });
+        }
+      }
+      if (serializable.length === 0) {
+        window.sessionStorage.removeItem(PushNotificationService.PENDING_OS_NOTIFICATIONS_STORAGE_KEY);
+      } else {
+        window.sessionStorage.setItem(
+          PushNotificationService.PENDING_OS_NOTIFICATIONS_STORAGE_KEY,
+          JSON.stringify(serializable)
+        );
+      }
+    } catch {
+      // Ignore restricted sessionStorage environments
+    }
+  }
+
+  private hydratePendingOsNotifications(): void {
+    try {
+      if (typeof window === 'undefined' || !window.sessionStorage) return;
+      const raw = window.sessionStorage.getItem(PushNotificationService.PENDING_OS_NOTIFICATIONS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      const now = Date.now();
+      for (const entry of parsed) {
+        if (
+          entry &&
+          typeof entry.key === 'string' &&
+          typeof entry.title === 'string' &&
+          entry.options &&
+          typeof entry.enqueuedAt === 'number' &&
+          now - entry.enqueuedAt <= PushNotificationService.PENDING_OS_NOTIFICATION_TTL_MS &&
+          !this.pendingOsNotifications.has(entry.key)
+        ) {
+          this.pendingOsNotifications.set(entry.key, {
+            title: entry.title,
+            options: entry.options as NotificationOptions,
+            enqueuedAt: entry.enqueuedAt,
+          });
+        }
+      }
+    } catch {
+      // Ignore malformed/restricted sessionStorage entries
+    }
+  }
+
   private enqueuePendingOsNotification(title: string, options: NotificationOptions): void {
     const key = String(options.tag || title || 'monvera-alert').trim();
     if (!key) return;
+    this.hydratePendingOsNotifications();
     if (this.pendingOsNotifications.has(key)) return;
 
     this.pendingOsNotifications.set(key, {
@@ -919,13 +1011,16 @@ export class PushNotificationService {
         this.pendingOsNotifications.delete(oldestKey);
       }
     }
+    this.persistPendingOsNotifications();
   }
 
   private async flushPendingOsNotifications(swReg: ServiceWorkerRegistration): Promise<void> {
+    this.hydratePendingOsNotifications();
     if (!this.isSwRegistrationUsableForShowNotification(swReg)) return;
     if (this.pendingOsNotifications.size === 0) return;
     if (this.getBrowserNotificationPermission() !== 'granted') {
       this.pendingOsNotifications.clear();
+      this.persistPendingOsNotifications();
       return;
     }
 
@@ -941,10 +1036,19 @@ export class PushNotificationService {
         await this.showWithSwActionsFallback(swReg, item.title, item.options);
       } catch (err) {
         this.pendingOsNotifications.set(key, item);
+        this.persistPendingOsNotifications();
         console.warn('[Push] Deferred OS notification retry failed:', err);
         break;
       }
     }
+    if (this.pendingOsNotifications.size === 0) {
+      this.pendingOsRetryAttempts = 0;
+      if (this.pendingOsRetryTimer) {
+        clearTimeout(this.pendingOsRetryTimer);
+        this.pendingOsRetryTimer = null;
+      }
+    }
+    this.persistPendingOsNotifications();
   }
 
   private async showWithSwActionsFallback(
@@ -967,6 +1071,7 @@ export class PushNotificationService {
   }
 
   private schedulePendingOsNotificationRecovery(): void {
+    this.hydratePendingOsNotifications();
     if (this.osRecoveryInFlight || this.pendingOsNotifications.size === 0) return;
     this.osRecoveryInFlight = true;
 
@@ -977,9 +1082,22 @@ export class PushNotificationService {
           await this.flushPendingOsNotifications(swReg);
         }
       } catch {
-        // Retry will still trigger on controllerchange or background activation recovery
+        // Retry will still trigger on controllerchange, background recovery, or bounded timer
       } finally {
         this.osRecoveryInFlight = false;
+        if (
+          this.pendingOsNotifications.size > 0 &&
+          this.pendingOsRetryAttempts < PushNotificationService.MAX_PENDING_OS_RECOVERY_RETRIES &&
+          !this.pendingOsRetryTimer
+        ) {
+          this.pendingOsRetryAttempts++;
+          const retryDelay =
+            this.deps.osRecoveryRetryDelayMs ?? PushNotificationService.PENDING_OS_RECOVERY_RETRY_DELAY_MS;
+          this.pendingOsRetryTimer = setTimeout(() => {
+            this.pendingOsRetryTimer = null;
+            this.schedulePendingOsNotificationRecovery();
+          }, retryDelay);
+        }
       }
     })();
   }
@@ -1089,6 +1207,8 @@ export class PushNotificationService {
             body: normalized.body,
             url: normalized.url,
             actionView: normalized.actionView,
+            ...(normalized.actionModal ? { actionModal: normalized.actionModal } : {}),
+            ...(normalized.actionSection ? { actionSection: normalized.actionSection } : {}),
             transactionId: normalized.transactionId,
             referenceId: normalized.referenceId,
             direction: normalized.direction,
@@ -1193,6 +1313,7 @@ export class PushNotificationService {
       if (swReg && typeof swReg.showNotification === 'function') {
         await this.showWithSwActionsFallback(swReg, title, mergedOptions);
         this.pendingOsNotifications.delete(tagKey);
+        this.persistPendingOsNotifications();
         return true;
       }
 

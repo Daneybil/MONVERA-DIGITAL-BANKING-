@@ -21,11 +21,28 @@ const ALLOWED_NOTIFICATION_VIEWS = new Set<SafeNotificationAppView>([
   'business',
 ]);
 
+export type SafeNotificationAppModal =
+  | 'withdraw'
+  | 'deposit'
+  | 'send'
+  | 'invest'
+  | 'receive';
+
+const ALLOWED_NOTIFICATION_MODALS = new Set<SafeNotificationAppModal>([
+  'withdraw',
+  'deposit',
+  'send',
+  'invest',
+  'receive',
+]);
+
 export const NOTIFICATION_NAV_STORAGE_KEY = 'monvera_notification_nav_target';
 
 export interface NotificationNavTarget {
   notificationId?: string;
   actionView: SafeNotificationAppView;
+  actionModal?: SafeNotificationAppModal;
+  actionSection?: string;
   actionRecordId?: string;
   referenceNumber?: string;
   url?: string;
@@ -46,6 +63,8 @@ export interface NormalizedPushNotification {
   category?: string;
   type?: string;
   actionView: SafeNotificationAppView;
+  actionModal?: SafeNotificationAppModal;
+  actionSection?: string;
   url: string;
   timestamp: number;
 }
@@ -57,6 +76,19 @@ export function sanitizePushActionView(
   if (typeof rawView !== 'string') return fallback;
   const clean = rawView.trim().toLowerCase() as SafeNotificationAppView;
   return ALLOWED_NOTIFICATION_VIEWS.has(clean) ? clean : fallback;
+}
+
+export function sanitizePushActionModal(rawModal: unknown): SafeNotificationAppModal | undefined {
+  if (typeof rawModal !== 'string') return undefined;
+  const clean = rawModal.trim().toLowerCase() as SafeNotificationAppModal;
+  return ALLOWED_NOTIFICATION_MODALS.has(clean) ? clean : undefined;
+}
+
+export function sanitizePushActionSection(rawSection: unknown): string | undefined {
+  if (typeof rawSection !== 'string') return undefined;
+  const clean = rawSection.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  if (!clean || clean.length > 40) return undefined;
+  return clean;
 }
 
 export function sanitizeRelativeAppUrl(rawUrl: unknown, fallback: string = '/dashboard?view=transactions'): string {
@@ -76,6 +108,8 @@ export function sanitizeRelativeAppUrl(rawUrl: unknown, fallback: string = '/das
 export function buildPushDeepLinkUrl(params: {
   baseUrl?: string;
   actionView?: string;
+  actionModal?: string;
+  actionSection?: string;
   transactionId?: string;
   referenceId?: string;
 }): string {
@@ -87,6 +121,19 @@ export function buildPushDeepLinkUrl(params: {
       'transactions'
     );
     parsed.searchParams.set('view', resolvedView);
+
+    const resolvedModal = sanitizePushActionModal(
+      params.actionModal ?? parsed.searchParams.get('actionModal')
+    );
+    const resolvedSection = sanitizePushActionSection(
+      params.actionSection ?? parsed.searchParams.get('actionSection')
+    );
+    if (resolvedModal) {
+      parsed.searchParams.set('actionModal', resolvedModal);
+    }
+    if (resolvedSection) {
+      parsed.searchParams.set('actionSection', resolvedSection);
+    }
 
     const txId = typeof params.transactionId === 'string' ? params.transactionId.trim() : '';
     const refId = typeof params.referenceId === 'string' ? params.referenceId.trim() : '';
@@ -236,9 +283,14 @@ export function normalizePushPayload(rawPayload: any): NormalizedPushNotificatio
   }
 
   let viewFromUrl: string | null = null;
+  let actionModalFromUrl: string | null = null;
+  let actionSectionFromUrl: string | null = null;
   if (extractedRelativeUrl) {
     try {
-      viewFromUrl = new URL(extractedRelativeUrl, 'https://monvera.invalid').searchParams.get('view');
+      const parsedUrl = new URL(extractedRelativeUrl, 'https://monvera.invalid');
+      viewFromUrl = parsedUrl.searchParams.get('view');
+      actionModalFromUrl = parsedUrl.searchParams.get('actionModal');
+      actionSectionFromUrl = parsedUrl.searchParams.get('actionSection');
     } catch {
       viewFromUrl = null;
     }
@@ -255,10 +307,18 @@ export function normalizePushPayload(rawPayload: any): NormalizedPushNotificatio
     data.actionView || root.actionView || viewFromUrl || defaultView,
     defaultView
   );
+  const actionModal = sanitizePushActionModal(
+    data.actionModal ?? root.actionModal ?? actionModalFromUrl
+  );
+  const actionSection = sanitizePushActionSection(
+    data.actionSection ?? root.actionSection ?? actionSectionFromUrl
+  );
 
   const url = buildPushDeepLinkUrl({
     baseUrl: extractedRelativeUrl || `/dashboard?view=${actionView}`,
     actionView,
+    actionModal,
+    actionSection,
     transactionId,
     referenceId,
   });
@@ -315,6 +375,8 @@ export function normalizePushPayload(rawPayload: any): NormalizedPushNotificatio
     category,
     type,
     actionView,
+    ...(actionModal ? { actionModal } : {}),
+    ...(actionSection ? { actionSection } : {}),
     url,
     timestamp: parsedTs,
   };
@@ -326,6 +388,8 @@ export function buildNotificationNavTargetFromNormalized(
   return {
     notificationId: normalized.id,
     actionView: normalized.actionView,
+    ...(normalized.actionModal ? { actionModal: normalized.actionModal } : {}),
+    ...(normalized.actionSection ? { actionSection: normalized.actionSection } : {}),
     actionRecordId: normalized.transactionId || normalized.referenceId,
     referenceNumber: normalized.referenceId || normalized.transactionId,
     url: normalized.url,
@@ -341,11 +405,13 @@ export function parseNotificationDeepLinkFromUrl(
     const cleanPath = String(pathname || '/').replace(/\/+$/, '') || '/';
     const params = new URLSearchParams(search || '');
     const viewParam = params.get('view');
+    const actionModal = sanitizePushActionModal(params.get('actionModal'));
+    const actionSection = sanitizePushActionSection(params.get('actionSection'));
     const transactionId = params.get('transactionId')?.trim() || '';
     const referenceId = params.get('referenceId')?.trim() || '';
 
     const isDashboardPath = cleanPath.toLowerCase() === '/dashboard';
-    const hasNotificationQuery = Boolean(viewParam || transactionId || referenceId);
+    const hasNotificationQuery = Boolean(viewParam || actionModal || actionSection || transactionId || referenceId);
 
     if (!isDashboardPath && !hasNotificationQuery) {
       return null;
@@ -358,11 +424,15 @@ export function parseNotificationDeepLinkFromUrl(
 
     return {
       actionView,
+      ...(actionModal ? { actionModal } : {}),
+      ...(actionSection ? { actionSection } : {}),
       actionRecordId: transactionId || referenceId || undefined,
       referenceNumber: referenceId || transactionId || undefined,
       url: buildPushDeepLinkUrl({
         baseUrl: `/dashboard?view=${actionView}`,
         actionView,
+        actionModal,
+        actionSection,
         transactionId: transactionId || undefined,
         referenceId: referenceId || undefined,
       }),
@@ -396,9 +466,13 @@ export function readPendingNotificationNavTarget(
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return null;
+    const actionModal = sanitizePushActionModal(parsed.actionModal);
+    const actionSection = sanitizePushActionSection(parsed.actionSection);
     return {
       notificationId: typeof parsed.notificationId === 'string' ? parsed.notificationId : undefined,
       actionView: sanitizePushActionView(parsed.actionView, 'transactions'),
+      ...(actionModal ? { actionModal } : {}),
+      ...(actionSection ? { actionSection } : {}),
       actionRecordId: typeof parsed.actionRecordId === 'string' ? parsed.actionRecordId : undefined,
       referenceNumber: typeof parsed.referenceNumber === 'string' ? parsed.referenceNumber : undefined,
       url: typeof parsed.url === 'string' ? sanitizeRelativeAppUrl(parsed.url) : undefined,

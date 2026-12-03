@@ -236,6 +236,8 @@ onBackgroundMessage(messaging, (payload) => {
     data: {
       url: normalized.url,
       actionView: normalized.actionView,
+      ...(normalized.actionModal ? { actionModal: normalized.actionModal } : {}),
+      ...(normalized.actionSection ? { actionSection: normalized.actionSection } : {}),
       transactionId: normalized.transactionId,
       referenceId: normalized.referenceId,
       direction: normalized.direction,
@@ -275,6 +277,8 @@ self.addEventListener('push', (event: PushEvent) => {
         data: {
           url: normalized.url,
           actionView: normalized.actionView,
+          ...(normalized.actionModal ? { actionModal: normalized.actionModal } : {}),
+          ...(normalized.actionSection ? { actionSection: normalized.actionSection } : {}),
           transactionId: normalized.transactionId,
           referenceId: normalized.referenceId,
           direction: normalized.direction,

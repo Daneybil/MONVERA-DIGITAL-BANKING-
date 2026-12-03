@@ -25,7 +25,12 @@ import {
   isNotificationWorkerEnabled,
   startNotificationOutboxWorker,
 } from './server/services/notificationOutboxWorker';
-import { persistCustomerNotification, maskAccountNumber, resolveCustomerNotificationContext } from './server/services/notificationStore';
+import {
+  persistCustomerNotification,
+  persistCustomerNotificationDetailed,
+  maskAccountNumber,
+  resolveCustomerNotificationContext,
+} from './server/services/notificationStore';
 import { UserProfile, InvestmentTermDays, LoanApplication, AdminSystemOverview } from './src/types';
 import {
   sanitizeAccountNumber,
@@ -1700,6 +1705,8 @@ app.post('/api/transfers/monvera', requireFirebaseAuth, async (req: Authenticate
       transaction: result.transaction,
       balanceMetrics: result.senderBalanceMetrics,
       recipientBalanceMetrics: result.recipientBalanceMetrics,
+      ...(result.senderNotification ? { senderNotification: result.senderNotification } : {}),
+      ...(result.notificationStatus?.warning ? { notificationWarning: result.notificationStatus.warning } : {}),
     });
 
     // Asynchronous multi-channel alerts (solely handled by durable outbox worker when enabled;
@@ -3152,6 +3159,7 @@ app.post('/api/card-activations/submit', requireFirebaseAuth, async (req: Authen
     success: true,
     request: result.request,
     message: 'Card activation request submitted successfully.',
+    ...(result.notificationWarning ? { notificationWarning: result.notificationWarning } : {}),
   });
 });
 
@@ -3199,7 +3207,11 @@ app.post('/api/admin/card-activations/:id/approve', requireAdminAuth, async (req
     return res.status(result.statusCode || 400).json({ error: result.error });
   }
 
-  return res.json({ success: true, request: result.request });
+  return res.json({
+    success: true,
+    request: result.request,
+    ...(result.notificationWarning ? { notificationWarning: result.notificationWarning } : {}),
+  });
 });
 
 // Administrator endpoint: reject card activation request with reason
@@ -3213,7 +3225,11 @@ app.post('/api/admin/card-activations/:id/reject', requireAdminAuth, async (req:
     return res.status(result.statusCode || 400).json({ error: result.error });
   }
 
-  return res.json({ success: true, request: result.request });
+  return res.json({
+    success: true,
+    request: result.request,
+    ...(result.notificationWarning ? { notificationWarning: result.notificationWarning } : {}),
+  });
 });
 
 export interface ReverseWithdrawalHandlerDeps {
@@ -3958,66 +3974,166 @@ app.post('/api/cards/create', requireFirebaseAuth, async (req: AuthenticatedRequ
   }
 });
 
-app.post('/api/cards/:id/toggle-freeze', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+export interface CardSecurityRouteDeps {
+  firestore?: typeof adminFirestore;
+  isAdminConfigured?: () => boolean;
+  isAdminFn?: typeof isCallerAdministrator;
+  persistNotificationDetailed?: typeof persistCustomerNotificationDetailed;
+  notificationDispatcher?: Pick<typeof serverNotificationDispatcher, 'dispatch'>;
+}
+
+export async function handleToggleCardFreeze(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: CardSecurityRouteDeps
+) {
   const { id } = req.params;
   const callerUid = req.auth?.uid;
+  const fs = deps?.firestore || adminFirestore;
+  const adminConfigured = deps?.isAdminConfigured ? deps.isAdminConfigured() : isFirebaseAdminConfigured();
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
   let card: any = null;
 
-  try {
-    const cardDocRef = adminFirestore.collection('cards').doc(id);
-    const cardSnap = await cardDocRef.get();
-    if (cardSnap.exists) {
-      card = cardSnap.data();
-      if (callerUid) {
-        const isCallerAdmin = await isCallerAdministrator(callerUid, req.auth?.email, req.auth);
-        if (!isCallerAdmin && card.userId !== callerUid) {
-          return res.status(403).json({ error: 'FORBIDDEN: You do not own this card.' });
+  if (adminConfigured || deps?.firestore) {
+    try {
+      const cardDocRef = fs.collection('cards').doc(id);
+      const cardSnap = await cardDocRef.get();
+      if (cardSnap.exists) {
+        card = { ...(cardSnap.data() || {}), id: cardSnap.id };
+        if (callerUid) {
+          const isCallerAdmin = await isAdminCheck(
+            callerUid,
+            req.auth?.email,
+            req.auth,
+            req.headers['x-admin-session'] as string | undefined
+          );
+          if (!isCallerAdmin && card.userId !== callerUid) {
+            return res.status(403).json({ error: 'FORBIDDEN: You do not own this card.' });
+          }
         }
+        card.status = card.status === 'ACTIVE' ? 'FROZEN' : 'ACTIVE';
+        card.updatedAt = new Date().toISOString();
+        await cardDocRef.set({ status: card.status, updatedAt: card.updatedAt }, { merge: true });
+        db.cards.set(id, card);
       }
-      card.status = card.status === 'ACTIVE' ? 'FROZEN' : 'ACTIVE';
-      card.updatedAt = new Date().toISOString();
-      await cardDocRef.set({ status: card.status, updatedAt: card.updatedAt }, { merge: true });
-      db.cards.set(id, card);
+    } catch (fsErr) {
+      console.warn('[/api/cards/:id/toggle-freeze] Firestore error:', fsErr);
     }
-  } catch (fsErr) {
-    console.warn('[/api/cards/:id/toggle-freeze] Firestore error:', fsErr);
   }
 
   if (!card) {
-    card = db.cards.get(id);
-    if (!card) return res.status(404).json({ error: 'Card not found' });
-    card.status = card.status === 'ACTIVE' ? 'FROZEN' : 'ACTIVE';
+    const memCard = db.cards.get(id);
+    if (!memCard) return res.status(404).json({ error: 'Card not found' });
+    if (callerUid) {
+      const isCallerAdmin = await isAdminCheck(
+        callerUid,
+        req.auth?.email,
+        req.auth,
+        req.headers['x-admin-session'] as string | undefined
+      );
+      if (!isCallerAdmin && memCard.userId !== callerUid) {
+        return res.status(403).json({ error: 'FORBIDDEN: You do not own this card.' });
+      }
+    }
+    memCard.status = memCard.status === 'ACTIVE' ? 'FROZEN' : 'ACTIVE';
+    memCard.updatedAt = new Date().toISOString();
+    card = memCard;
   }
 
-  // Persistent deterministic notification for card freeze/unfreeze
+  const nowIso = card.updatedAt || new Date().toISOString();
+  const tsKey = nowIso.replace(/[^0-9]/g, '');
+  const notifId = `notif_card_frz_${id}_${tsKey}`;
+  const maskedLast4 = String(card.maskedNumber || card.cardNumber || '0000').slice(-4);
+  const title = `Card ${card.status === 'FROZEN' ? 'Frozen' : 'Reactivated'}`;
+  const message = `Your ${card.cardTier || 'Monvera'} card (•••• ${maskedLast4}) has been ${
+    card.status === 'FROZEN' ? 'locked' : 'unlocked'
+  }.`;
+
+  const persistNotif = deps?.persistNotificationDetailed || persistCustomerNotificationDetailed;
+  const dispatcher = deps?.notificationDispatcher || serverNotificationDispatcher;
+  const notifWarnings: string[] = [];
+
   try {
-    const tsKey = (card.updatedAt || new Date().toISOString()).replace(/[^0-9]/g, '');
-    await persistCustomerNotification({
-      id: `notif_card_frz_${id}_${tsKey}`,
-      userId: card.userId,
-      title: `Card ${card.status === 'FROZEN' ? 'Frozen' : 'Reactivated'}`,
-      message: `Your ${card.cardTier || 'Monvera'} card (•••• ${(card.maskedNumber || card.cardNumber || '0000').slice(-4)}) has been ${
-        card.status === 'FROZEN' ? 'locked' : 'unlocked'
-      }.`,
-      type: 'SECURITY',
-      severity: card.status === 'FROZEN' ? 'warning' : 'success',
-      createdAt: card.updatedAt || new Date().toISOString(),
-      referenceId: id,
-      actionView: 'cards',
-      actionRecordId: id,
-      metadata: {
-        category: 'SECURITY',
-        eventType: card.status === 'FROZEN' ? 'CARD_FROZEN' : 'CARD_UNFROZEN',
-        requestType: 'Debit / Virtual Card Security',
-        status: card.status,
-        cardId: id,
-        date: card.updatedAt || new Date().toISOString(),
+    const notifResult = await persistNotif(
+      {
+        id: notifId,
+        userId: card.userId,
+        title,
+        message,
+        type: 'SECURITY',
+        severity: card.status === 'FROZEN' ? 'warning' : 'success',
+        createdAt: nowIso,
+        referenceId: id,
+        actionView: 'cards',
+        actionRecordId: id,
+        metadata: {
+          category: 'SECURITY',
+          eventType: card.status === 'FROZEN' ? 'CARD_FROZEN' : 'CARD_UNFROZEN',
+          requestType: 'Debit / Virtual Card Security',
+          status: card.status,
+          cardId: id,
+          date: nowIso,
+        },
       },
-    });
+      { firestore: fs, isAdminConfigured: () => adminConfigured || Boolean(deps?.firestore) }
+    );
+    if ((adminConfigured || deps?.firestore) && !notifResult.persistedToFirestore) {
+      notifWarnings.push(notifResult.error || 'In-app notification persistence incomplete');
+    }
+  } catch (notifErr: any) {
+    notifWarnings.push(notifErr?.message || String(notifErr));
+  }
+
+  let contactEmail: string | undefined;
+  let contactPhone: string | undefined;
+  try {
+    if ((adminConfigured || deps?.firestore) && card.userId) {
+      const uSnap = await fs.collection('users').doc(card.userId).get();
+      if (uSnap.exists) {
+        const uData = uSnap.data() as any;
+        if (uData?.email) contactEmail = uData.email;
+        if (uData?.phone) contactPhone = uData.phone;
+      }
+    }
+    const memUser = db.users.get(card.userId);
+    if (!contactEmail && memUser?.email) contactEmail = memUser.email;
+    if (!contactPhone && memUser?.phone) contactPhone = memUser.phone;
   } catch {}
 
-  res.json({ success: true, card });
-});
+  try {
+    await dispatcher.dispatch({
+      transactionId: notifId,
+      referenceNumber: id,
+      eventKey: `card_frz_${id}_${card.status}_${tsKey}`,
+      type: 'SECURITY',
+      category: 'SECURITY',
+      userId: card.userId,
+      title,
+      body: message,
+      direction: 'INFO',
+      actionUrl: '/dashboard?view=cards',
+      accountMasked: `${card.cardTier || 'Monvera'} •••• ${maskedLast4}`,
+      ...(contactEmail ? { recipientEmail: contactEmail } : {}),
+      ...(contactPhone ? { recipientPhone: contactPhone } : {}),
+    });
+  } catch (pushErr: any) {
+    notifWarnings.push(`push: ${pushErr?.message || String(pushErr)}`);
+  }
+
+  if (notifWarnings.length > 0) {
+    console.warn(`[/api/cards/${id}/toggle-freeze] Card updated, notification warning:`, notifWarnings.join('; '));
+  }
+
+  return res.json({
+    success: true,
+    card,
+    ...(notifWarnings.length > 0 ? { notificationWarning: notifWarnings.join('; ') } : {}),
+  });
+}
+
+app.post('/api/cards/:id/toggle-freeze', optionalFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleToggleCardFreeze(req, res)
+);
 
 app.post('/api/cards/:id/update-limits', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;

@@ -586,7 +586,9 @@ export const firestoreSync = {
     userId: string,
     onUpdate: (notifs: NotificationItem[]) => void,
     userAccountNumber?: string,
-    userEmail?: string
+    userEmail?: string,
+    onError?: (err: any) => void,
+    onConnected?: () => void
   ): () => void {
     if (!userId) return () => {};
 
@@ -615,6 +617,7 @@ export const firestoreSync = {
         fsUnsubscribe = onSnapshot(
           qNotifs,
           (snap) => {
+            onConnected?.();
             const list: NotificationItem[] = [];
             snap.forEach((d) => {
               const data = d.data() as any;
@@ -632,14 +635,17 @@ export const firestoreSync = {
           },
           (err) => {
             console.warn('[Firestore] notifications subscription note:', err);
+            onError?.(err);
             this.getNotificationsForUser(userId, userAccountNumber, userEmail).then(onUpdate).catch(() => {});
           }
         );
       } catch (err) {
         console.warn('[Firestore] subscribeToNotifications setup note:', err);
+        onError?.(err);
         this.getNotificationsForUser(userId, userAccountNumber, userEmail).then(onUpdate).catch(() => {});
       }
     } else {
+      onError?.(new Error('Firestore client unavailable'));
       this.getNotificationsForUser(userId, userAccountNumber, userEmail).then(onUpdate).catch(() => {});
     }
 

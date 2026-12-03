@@ -382,6 +382,8 @@ export interface DispatchNotificationEvent {
   description?: string;
   direction?: 'DEBIT' | 'CREDIT' | 'INFO';
   actionUrl?: string;
+  actionModal?: 'withdraw' | 'deposit' | 'send' | 'invest' | 'receive';
+  actionSection?: string;
   recipientName?: string;
   recipientEmail?: string;
   recipientPhone?: string;
@@ -614,6 +616,31 @@ function sanitizeQueryIdParam(raw: unknown): string {
     .slice(0, 96);
 }
 
+const ALLOWED_PUSH_ACTION_MODALS = new Set([
+  'withdraw',
+  'deposit',
+  'send',
+  'invest',
+  'receive',
+]);
+
+function sanitizePushActionModal(
+  raw: unknown
+): 'withdraw' | 'deposit' | 'send' | 'invest' | 'receive' | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toLowerCase();
+  return ALLOWED_PUSH_ACTION_MODALS.has(clean)
+    ? (clean as 'withdraw' | 'deposit' | 'send' | 'invest' | 'receive')
+    : undefined;
+}
+
+function sanitizePushActionSection(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  if (!clean || clean.length > 40) return undefined;
+  return clean;
+}
+
 function inferPushEventDirection(
   event: DispatchNotificationEvent,
   customTitle: string,
@@ -677,6 +704,8 @@ export function formatSafePushContent(event: DispatchNotificationEvent): {
   body: string;
   url: string;
   actionView: string;
+  actionModal?: 'withdraw' | 'deposit' | 'send' | 'invest' | 'receive';
+  actionSection?: string;
   category: NotificationCategory;
   safeRef: string;
   transactionId: string;
@@ -712,9 +741,17 @@ export function formatSafePushContent(event: DispatchNotificationEvent): {
   const sanitizedBaseUrl = sanitizeActionUrl(event.actionUrl);
   let url = sanitizedBaseUrl;
   let actionView = 'transactions';
+  let resolvedActionModal = sanitizePushActionModal(event.actionModal);
+  let resolvedActionSection = sanitizePushActionSection(event.actionSection);
   try {
     const parsed = new URL(sanitizedBaseUrl, 'https://monvera.invalid');
     const existingView = (parsed.searchParams.get('view') || '').trim().toLowerCase();
+    if (!resolvedActionModal) {
+      resolvedActionModal = sanitizePushActionModal(parsed.searchParams.get('actionModal'));
+    }
+    if (!resolvedActionSection) {
+      resolvedActionSection = sanitizePushActionSection(parsed.searchParams.get('actionSection'));
+    }
     const isTransactionCategory =
       category === 'TRANSACTION' ||
       event.type === 'MONEY_SENT' ||
@@ -733,6 +770,12 @@ export function formatSafePushContent(event: DispatchNotificationEvent): {
     }
 
     parsed.searchParams.set('view', actionView);
+    if (resolvedActionModal) {
+      parsed.searchParams.set('actionModal', resolvedActionModal);
+    }
+    if (resolvedActionSection) {
+      parsed.searchParams.set('actionSection', resolvedActionSection);
+    }
     if (safeTxId && safeTxId !== 'MV-ALERT') {
       parsed.searchParams.set('transactionId', safeTxId);
     }
@@ -828,6 +871,8 @@ export function formatSafePushContent(event: DispatchNotificationEvent): {
     body: customBody || fallbackBody,
     url,
     actionView,
+    ...(resolvedActionModal ? { actionModal: resolvedActionModal } : {}),
+    ...(resolvedActionSection ? { actionSection: resolvedActionSection } : {}),
     category,
     safeRef,
     transactionId: safeTxId,
@@ -2206,6 +2251,8 @@ export class ServerNotificationDispatcher {
               data: {
                 url: content.url,
                 actionView: content.actionView,
+                ...(content.actionModal ? { actionModal: content.actionModal } : {}),
+                ...(content.actionSection ? { actionSection: content.actionSection } : {}),
                 transactionId: content.transactionId,
                 referenceId: content.safeRef,
                 category: content.category,
@@ -2229,6 +2276,8 @@ export class ServerNotificationDispatcher {
             currency: content.currency,
             description: content.description,
             actionView: content.actionView,
+            ...(content.actionModal ? { actionModal: content.actionModal } : {}),
+            ...(content.actionSection ? { actionSection: content.actionSection } : {}),
             url: content.url,
             eventKey: String(event.eventKey || ''),
             timestamp: nowIso,
@@ -2331,6 +2380,24 @@ export class ServerNotificationDispatcher {
       finalStatus = 'FAILED';
     }
 
+    const errorCodes = Array.from(new Set(transientFailures.map((f) => f.code)));
+    const lastErrorSummary =
+      finalStatus === 'FAILED' || finalStatus === 'PARTIAL'
+        ? `Push dispatch ${finalStatus}: ${errorCodes.join(', ') || 'UNKNOWN_ERROR'} (failed=${transientFailures.length}, delivered=${totalDeliveredIds.length}, removedInvalid=${removedInvalidCount})`
+        : undefined;
+
+    if (finalStatus === 'FAILED' || finalStatus === 'PARTIAL') {
+      console.warn('[Push Service] Dispatch incomplete:', {
+        dispatchKey: resolveDispatchKey(event),
+        userId: event.userId,
+        finalStatus,
+        deliveredDevices: totalDeliveredIds.length,
+        failedDevices: transientFailures.length,
+        removedInvalidCount,
+        errorCodes,
+      });
+    }
+
     const finalUpdate = await this.updateDispatchRecordAsLeaseOwner(
       fs,
       lease.logRef,
@@ -2342,6 +2409,7 @@ export class ServerNotificationDispatcher {
         removedInvalidTokens: removedInvalidCount,
         leaseExpiresAt: finishIso,
         updatedAt: finishIso,
+        ...(lastErrorSummary ? { lastError: lastErrorSummary } : {}),
         ...(finalStatus === 'SENT' ? { sentAt: finishIso } : {}),
       },
       outboxCtx
@@ -2423,16 +2491,28 @@ export class ServerNotificationDispatcher {
       metadata: notification.metadata,
     }).catch((err) => console.warn('[Notification Dispatcher] Persist note:', err?.message || err));
 
+    const actionParams = new URLSearchParams();
+    if (notification.actionView) actionParams.set('view', notification.actionView);
+    if (notification.actionModal) actionParams.set('actionModal', notification.actionModal);
+    if (notification.actionSection) actionParams.set('actionSection', notification.actionSection);
+    const actionQuery = actionParams.toString();
+    const resolvedActionUrl = actionQuery ? `/dashboard?${actionQuery}` : '/dashboard';
+
     await this.dispatch({
       transactionId: notifId,
       referenceNumber: safeRef,
+      eventKey: notifId,
       type: realCategory,
       category: realCategory,
       userId,
       title: notification.title,
       body: notification.message,
-      actionUrl: notification.actionView ? `/dashboard?view=${notification.actionView}` : '/dashboard',
-    }).catch(() => {});
+      actionUrl: resolvedActionUrl,
+      ...(notification.actionModal ? { actionModal: notification.actionModal } : {}),
+      ...(notification.actionSection ? { actionSection: notification.actionSection } : {}),
+    }).catch((err) => {
+      console.warn('[Notification Dispatcher] Push/channel dispatch note:', err?.message || err);
+    });
   }
 }
 

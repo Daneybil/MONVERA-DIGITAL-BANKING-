@@ -3,6 +3,7 @@ import { useAuth } from '../../context/AuthContext';
 import { api } from '../../services/api';
 import { firestoreSync } from '../../services/firestoreSync';
 import { KycVerificationModal } from '../kyc/KycVerificationModal';
+import { CountrySelector } from '../common/CountrySelector';
 import { UserProfile } from '../../types';
 import {
   User,
@@ -355,7 +356,7 @@ export const ProfileView: React.FC = () => {
     setEditLastName(currentUser.lastName || '');
     setEditPhone(currentUser.phone || '');
     setEditDateOfBirth(currentUser.dateOfBirth || '');
-    setEditCountry(currentUser.country || 'United States');
+    setEditCountry(currentUser.country || '');
     setEditStreetAddress(currentUser.streetAddress || (currentUser as any).address || '');
     setEditMaritalStatus(currentUser.maritalStatus || 'Single');
     setEditBusinessName(currentUser.businessName || '');
@@ -384,6 +385,10 @@ export const ProfileView: React.FC = () => {
 
     try {
       const cleanFullName = `${trimmedFirst} ${trimmedLast}`.trim();
+      const initialCountry = (currentUser.country || '').trim();
+      const trimmedCountry = editCountry.trim();
+      const shouldUpdateCountry = Boolean(trimmedCountry) && trimmedCountry !== initialCountry;
+
       const updatedUser: UserProfile = {
         ...currentUser,
         firstName: trimmedFirst,
@@ -395,7 +400,7 @@ export const ProfileView: React.FC = () => {
         kycLastName: trimmedLast,
         phone: editPhone.trim(),
         dateOfBirth: editDateOfBirth.trim(),
-        country: editCountry.trim(),
+        ...(shouldUpdateCountry ? { country: trimmedCountry } : {}),
         streetAddress: editStreetAddress.trim(),
         maritalStatus: editMaritalStatus.trim(),
         businessName: editBusinessName.trim() || undefined,
@@ -411,7 +416,7 @@ export const ProfileView: React.FC = () => {
         lastName: trimmedLast,
         phone: editPhone.trim(),
         dateOfBirth: editDateOfBirth.trim(),
-        country: editCountry.trim(),
+        ...(shouldUpdateCountry ? { country: trimmedCountry } : {}),
         streetAddress: editStreetAddress.trim(),
         maritalStatus: editMaritalStatus.trim(),
         businessName: editBusinessName.trim() || undefined,
@@ -424,12 +429,15 @@ export const ProfileView: React.FC = () => {
         fullName: cleanFullName,
         phone: editPhone.trim(),
         dateOfBirth: editDateOfBirth.trim(),
-        country: editCountry.trim(),
         address: editStreetAddress.trim(),
         streetAddress: editStreetAddress.trim(),
         maritalStatus: editMaritalStatus.trim(),
         businessName: editBusinessName.trim() || undefined,
       };
+
+      if (shouldUpdateCountry) {
+        fsPayload.country = trimmedCountry;
+      }
 
       if (!isKycVerified) {
         fsPayload.kycFullName = cleanFullName;
@@ -1070,13 +1078,12 @@ export const ProfileView: React.FC = () => {
                     </div>
 
                     <div className="space-y-1.5">
-                      <label className="block text-xs font-bold text-slate-700">Country of Residence</label>
-                      <input
-                        type="text"
+                      <CountrySelector
+                        id="profile-country-selector"
                         value={editCountry}
-                        onChange={(e) => setEditCountry(e.target.value)}
-                        placeholder="e.g. United States"
-                        className="w-full py-2.5 px-3.5 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-sky-500 text-sm font-medium text-slate-900"
+                        onChange={(country) => setEditCountry(country.name)}
+                        label="Country of Residence"
+                        placeholder="Select your country"
                       />
                     </div>
 

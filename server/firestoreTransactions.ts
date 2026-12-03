@@ -17,8 +17,20 @@ import {
   CardActivationRequest,
 } from '../src/types';
 import { evaluateAndProcessWelcomeReward } from './welcomeRewardService';
-import { persistCustomerNotification, maskAccountNumber } from './services/notificationStore';
-import { buildTransactionLifecycleEventKey } from './services/notificationDispatcher';
+import {
+  persistCustomerNotification,
+  persistCustomerNotificationDetailed,
+  prepareCustomerNotificationsBatch,
+  writePreparedCustomerNotificationsBatchInTransaction,
+  upsertCustomerNotificationInMemory,
+  maskAccountNumber,
+  type PersistNotificationInput,
+} from './services/notificationStore';
+import {
+  ServerNotificationDispatcher,
+  serverNotificationDispatcher,
+  buildTransactionLifecycleEventKey,
+} from './services/notificationDispatcher';
 import {
   prepareNotificationOutboxBatch,
   writePreparedNotificationOutboxBatchInTransaction,
@@ -29,6 +41,8 @@ import {
 export interface ServerTransactionDeps {
   firestore?: Firestore;
   isAdminConfigured?: () => boolean;
+  persistNotificationDetailed?: typeof persistCustomerNotificationDetailed;
+  notificationDispatcher?: Pick<ServerNotificationDispatcher, 'dispatch' | 'dispatchNotification'>;
 }
 
 export type ClassifiedFirestoreErrorCode =
@@ -322,12 +336,21 @@ export interface TransferParams {
   referenceNumber?: string;
 }
 
+export interface TransferNotificationStatus {
+  senderPersisted: boolean;
+  recipientPersisted: boolean;
+  warning?: string;
+}
+
 export interface TransferResult {
   success: boolean;
   transaction?: Transaction;
   senderBalanceMetrics?: BalanceMetrics;
   recipientBalanceMetrics?: BalanceMetrics;
   isDuplicate?: boolean;
+  senderNotification?: NotificationItem | null;
+  recipientNotification?: NotificationItem | null;
+  notificationStatus?: TransferNotificationStatus;
   error?: string;
 }
 
@@ -908,6 +931,7 @@ export async function executeServerTransfer(
   let finalRecipientMetrics: BalanceMetrics | null = null;
   let isDuplicate = false;
   let outboxWriteResult: WrittenOutboxBatchResult | null = null;
+  let atomicWrittenNotifs: NotificationItem[] | null = null;
 
   try {
     if (adminConfigured) {
@@ -1170,7 +1194,85 @@ export async function executeServerTransfer(
             },
           },
         ];
+        const cleanKey = (finalTx.referenceNumber || finalTx.id).replace(/[^a-zA-Z0-9_-]/g, '');
+        const amtFormatted = transferAmount.toLocaleString('en-US', { minimumFractionDigits: 2 });
+        const suppliedTransferDesc =
+          typeof description === 'string' && description.trim() ? description.trim() : undefined;
+
+        const recipNotifInput: PersistNotificationInput = {
+          id: `notif_trf_cr_${cleanKey}_${recipientUid}`,
+          userId: recipientUid,
+          title: 'Money Received',
+          message: `You received $${amtFormatted} from ${senderName} (${maskAccountNumber(senderAcc)}). Reference: ${finalTx.referenceNumber}.`,
+          type: 'TRANSACTION',
+          severity: 'success',
+          createdAt: finalTx.createdAt,
+          referenceId: finalTx.referenceNumber,
+          actionView: 'transactions',
+          actionRecordId: finalTx.id,
+          metadata: {
+            category: 'TRANSACTION',
+            eventType: 'MONEY_RECEIVED',
+            customerName: recipientName,
+            senderName,
+            recipientName,
+            accountNumberMasked: maskAccountNumber(recipientAcc),
+            counterpartyName: senderName,
+            counterpartyAccountMasked: maskAccountNumber(senderAcc),
+            transactionType: 'TRANSFER',
+            direction: 'CREDIT',
+            amount: transferAmount,
+            currency: finalTx.currency || 'USD',
+            status: finalTx.status,
+            referenceNumber: finalTx.referenceNumber,
+            ...(suppliedTransferDesc
+              ? { description: suppliedTransferDesc, descriptionProvided: true }
+              : { descriptionProvided: false }),
+            date: finalTx.createdAt,
+          },
+        };
+
+        const senderNotifInput: PersistNotificationInput = {
+          id: `notif_trf_db_${cleanKey}_${senderUid}`,
+          userId: senderUid,
+          title: 'Money Sent',
+          message: `You sent $${amtFormatted} to ${recipientName} (${maskAccountNumber(recipientAcc)}). Reference: ${finalTx.referenceNumber}.`,
+          type: 'TRANSACTION',
+          severity: 'info',
+          createdAt: finalTx.createdAt,
+          referenceId: finalTx.referenceNumber,
+          actionView: 'transactions',
+          actionRecordId: finalTx.id,
+          metadata: {
+            category: 'TRANSACTION',
+            eventType: 'MONEY_SENT',
+            customerName: senderName,
+            senderName,
+            recipientName,
+            destinationLabel: `${recipientName} (${maskAccountNumber(recipientAcc)})`,
+            accountNumberMasked: maskAccountNumber(senderAcc),
+            counterpartyName: recipientName,
+            counterpartyAccountMasked: maskAccountNumber(recipientAcc),
+            transactionType: 'TRANSFER',
+            direction: 'DEBIT',
+            amount: transferAmount,
+            currency: finalTx.currency || 'USD',
+            status: finalTx.status,
+            referenceNumber: finalTx.referenceNumber,
+            ...(suppliedTransferDesc
+              ? { description: suppliedTransferDesc, descriptionProvided: true }
+              : { descriptionProvided: false }),
+            date: finalTx.createdAt,
+          },
+        };
+
         const transferOutboxBatch = await prepareNotificationOutboxBatch(transaction, fs, transferOutboxInputs);
+        const transferNotifBatch = !deps?.persistNotificationDetailed
+          ? await prepareCustomerNotificationsBatch(transaction, fs, [recipNotifInput, senderNotifInput], {
+              firestore: fs,
+              isAdminConfigured: () => adminConfigured,
+            })
+          : null;
 
         // Atomic commit: write sender account
         transaction.set(
@@ -1220,9 +1322,16 @@ export async function executeServerTransfer(
           );
         }
 
-        // Atomic commit: write transaction ledger record & durable notification outbox records
+        // Atomic commit: write transaction ledger record, durable notification outbox records, and deterministic customer notifications
         transaction.set(txRef, finalTx, { merge: true });
         outboxWriteResult = writePreparedNotificationOutboxBatchInTransaction(transaction, transferOutboxBatch);
+        if (transferNotifBatch) {
+          atomicWrittenNotifs = writePreparedCustomerNotificationsBatchInTransaction(
+            transaction,
+            transferNotifBatch,
+            nowIso
+          );
+        }
       });
       if (finalTx) {
         reportOutboxPreparationIssues('executeServerTransfer', finalTx.id, outboxWriteResult);
@@ -1285,81 +1394,148 @@ export async function executeServerTransfer(
         db.accounts.get(rChkId)!.availableBalance = finalRecipientMetrics.availableBalance;
       }
 
+      let senderNotification: NotificationItem | null = null;
+      let recipientNotification: NotificationItem | null = null;
+      let notificationStatus: TransferNotificationStatus = {
+        senderPersisted: isDuplicate,
+        recipientPersisted: isDuplicate,
+      };
+
       // Dispatch persistent in-app notifications for both recipient (CREDIT) and sender (DEBIT) on non-duplicate transfers
       if (!isDuplicate) {
-        const cleanKey = (finalTx.referenceNumber || finalTx.id).replace(/[^a-zA-Z0-9_-]/g, '');
-        const amtFormatted = transferAmount.toLocaleString('en-US', { minimumFractionDigits: 2 });
-        const suppliedTransferDesc =
-          typeof description === 'string' && description.trim() ? description.trim() : undefined;
+        if (atomicWrittenNotifs && atomicWrittenNotifs.length > 0) {
+          for (const item of atomicWrittenNotifs) {
+            const merged = upsertCustomerNotificationInMemory(item);
+            if (merged.userId === senderUid) {
+              senderNotification = merged;
+            } else if (merged.userId === recipientUid) {
+              recipientNotification = merged;
+            }
+          }
+          notificationStatus = {
+            senderPersisted: Boolean(senderNotification),
+            recipientPersisted: Boolean(recipientNotification),
+          };
+        } else {
+          const cleanKey = (finalTx.referenceNumber || finalTx.id).replace(/[^a-zA-Z0-9_-]/g, '');
+          const amtFormatted = transferAmount.toLocaleString('en-US', { minimumFractionDigits: 2 });
+          const suppliedTransferDesc =
+            typeof description === 'string' && description.trim() ? description.trim() : undefined;
 
-        // Recipient notification (CREDIT)
-        persistCustomerNotification({
-          id: `notif_trf_cr_${cleanKey}_${recipientUid}`,
-          userId: recipientUid,
-          title: 'Money Received',
-          message: `You received $${amtFormatted} from ${senderName} (${maskAccountNumber(senderAcc)}). Reference: ${finalTx.referenceNumber}.`,
-          type: 'TRANSACTION',
-          severity: 'success',
-          createdAt: finalTx.createdAt,
-          referenceId: finalTx.referenceNumber,
-          actionView: 'transactions',
-          actionRecordId: finalTx.id,
-          metadata: {
-            category: 'TRANSACTION',
-            eventType: 'MONEY_RECEIVED',
-            customerName: recipientName,
-            senderName,
-            recipientName,
-            accountNumberMasked: maskAccountNumber(recipientAcc),
-            counterpartyName: senderName,
-            counterpartyAccountMasked: maskAccountNumber(senderAcc),
-            transactionType: 'TRANSFER',
-            direction: 'CREDIT',
-            amount: transferAmount,
-            currency: finalTx.currency || 'USD',
-            status: finalTx.status,
-            referenceNumber: finalTx.referenceNumber,
-            ...(suppliedTransferDesc
-              ? { description: suppliedTransferDesc, descriptionProvided: true }
-              : { descriptionProvided: false }),
-            date: finalTx.createdAt,
-          },
-        }).catch(() => {});
+          const recipNotifInput: PersistNotificationInput = {
+            id: `notif_trf_cr_${cleanKey}_${recipientUid}`,
+            userId: recipientUid,
+            title: 'Money Received',
+            message: `You received $${amtFormatted} from ${senderName} (${maskAccountNumber(senderAcc)}). Reference: ${finalTx.referenceNumber}.`,
+            type: 'TRANSACTION',
+            severity: 'success',
+            createdAt: finalTx.createdAt,
+            referenceId: finalTx.referenceNumber,
+            actionView: 'transactions',
+            actionRecordId: finalTx.id,
+            metadata: {
+              category: 'TRANSACTION',
+              eventType: 'MONEY_RECEIVED',
+              customerName: recipientName,
+              senderName,
+              recipientName,
+              accountNumberMasked: maskAccountNumber(recipientAcc),
+              counterpartyName: senderName,
+              counterpartyAccountMasked: maskAccountNumber(senderAcc),
+              transactionType: 'TRANSFER',
+              direction: 'CREDIT',
+              amount: transferAmount,
+              currency: finalTx.currency || 'USD',
+              status: finalTx.status,
+              referenceNumber: finalTx.referenceNumber,
+              ...(suppliedTransferDesc
+                ? { description: suppliedTransferDesc, descriptionProvided: true }
+                : { descriptionProvided: false }),
+              date: finalTx.createdAt,
+            },
+          };
 
-        // Sender notification (DEBIT)
-        persistCustomerNotification({
-          id: `notif_trf_db_${cleanKey}_${senderUid}`,
-          userId: senderUid,
-          title: 'Money Sent',
-          message: `You sent $${amtFormatted} to ${recipientName} (${maskAccountNumber(recipientAcc)}). Reference: ${finalTx.referenceNumber}.`,
-          type: 'TRANSACTION',
-          severity: 'info',
-          createdAt: finalTx.createdAt,
-          referenceId: finalTx.referenceNumber,
-          actionView: 'transactions',
-          actionRecordId: finalTx.id,
-          metadata: {
-            category: 'TRANSACTION',
-            eventType: 'MONEY_SENT',
-            customerName: senderName,
-            senderName,
-            recipientName,
-            destinationLabel: `${recipientName} (${maskAccountNumber(recipientAcc)})`,
-            accountNumberMasked: maskAccountNumber(senderAcc),
-            counterpartyName: recipientName,
-            counterpartyAccountMasked: maskAccountNumber(recipientAcc),
-            transactionType: 'TRANSFER',
-            direction: 'DEBIT',
-            amount: transferAmount,
-            currency: finalTx.currency || 'USD',
-            status: finalTx.status,
-            referenceNumber: finalTx.referenceNumber,
-            ...(suppliedTransferDesc
-              ? { description: suppliedTransferDesc, descriptionProvided: true }
-              : { descriptionProvided: false }),
-            date: finalTx.createdAt,
-          },
-        }).catch(() => {});
+          const senderNotifInput: PersistNotificationInput = {
+            id: `notif_trf_db_${cleanKey}_${senderUid}`,
+            userId: senderUid,
+            title: 'Money Sent',
+            message: `You sent $${amtFormatted} to ${recipientName} (${maskAccountNumber(recipientAcc)}). Reference: ${finalTx.referenceNumber}.`,
+            type: 'TRANSACTION',
+            severity: 'info',
+            createdAt: finalTx.createdAt,
+            referenceId: finalTx.referenceNumber,
+            actionView: 'transactions',
+            actionRecordId: finalTx.id,
+            metadata: {
+              category: 'TRANSACTION',
+              eventType: 'MONEY_SENT',
+              customerName: senderName,
+              senderName,
+              recipientName,
+              destinationLabel: `${recipientName} (${maskAccountNumber(recipientAcc)})`,
+              accountNumberMasked: maskAccountNumber(senderAcc),
+              counterpartyName: recipientName,
+              counterpartyAccountMasked: maskAccountNumber(recipientAcc),
+              transactionType: 'TRANSFER',
+              direction: 'DEBIT',
+              amount: transferAmount,
+              currency: finalTx.currency || 'USD',
+              status: finalTx.status,
+              referenceNumber: finalTx.referenceNumber,
+              ...(suppliedTransferDesc
+                ? { description: suppliedTransferDesc, descriptionProvided: true }
+                : { descriptionProvided: false }),
+              date: finalTx.createdAt,
+            },
+          };
+
+          const persistNotif = deps?.persistNotificationDetailed || persistCustomerNotificationDetailed;
+          const storeDeps = { firestore: fs, isAdminConfigured: () => adminConfigured };
+          const [recipSettled, senderSettled] = await Promise.allSettled([
+            persistNotif(recipNotifInput, storeDeps),
+            persistNotif(senderNotifInput, storeDeps),
+          ]);
+
+          const failures: string[] = [];
+          let recipOk = !adminConfigured;
+          let senderOk = !adminConfigured;
+
+          if (recipSettled.status === 'fulfilled') {
+            recipientNotification = recipSettled.value.notification;
+            recipOk = adminConfigured ? recipSettled.value.persistedToFirestore : Boolean(recipSettled.value.notification);
+            if (adminConfigured && !recipSettled.value.persistedToFirestore) {
+              failures.push(`recipient: ${recipSettled.value.error || 'Firestore persistence unavailable'}`);
+            }
+          } else {
+            recipOk = false;
+            failures.push(`recipient: ${recipSettled.reason?.message || String(recipSettled.reason)}`);
+          }
+
+          if (senderSettled.status === 'fulfilled') {
+            senderNotification = senderSettled.value.notification;
+            senderOk = adminConfigured ? senderSettled.value.persistedToFirestore : Boolean(senderSettled.value.notification);
+            if (adminConfigured && !senderSettled.value.persistedToFirestore) {
+              failures.push(`sender: ${senderSettled.value.error || 'Firestore persistence unavailable'}`);
+            }
+          } else {
+            senderOk = false;
+            failures.push(`sender: ${senderSettled.reason?.message || String(senderSettled.reason)}`);
+          }
+
+          if (failures.length > 0) {
+            console.error(
+              `[executeServerTransfer] Transfer ${finalTx.id} committed, but notification persistence reported error(s): ${failures.join('; ')}`
+            );
+          }
+
+          notificationStatus = {
+            senderPersisted: senderOk,
+            recipientPersisted: recipOk,
+            ...(failures.length > 0
+              ? { warning: `Transfer settled, but notification persistence encountered an error (${failures.join('; ')}).` }
+              : {}),
+          };
+        }
       }
 
       return {
@@ -1368,6 +1544,9 @@ export async function executeServerTransfer(
         senderBalanceMetrics: finalSenderMetrics || undefined,
         recipientBalanceMetrics: finalRecipientMetrics || undefined,
         isDuplicate,
+        ...(senderNotification ? { senderNotification } : {}),
+        ...(recipientNotification ? { recipientNotification } : {}),
+        notificationStatus,
       };
     }
 
@@ -7683,9 +7862,13 @@ export interface SubmitCardActivationParams {
   requestId?: string;
 }
 
-export async function submitCardActivationRequest(params: SubmitCardActivationParams): Promise<{
+export async function submitCardActivationRequest(
+  params: SubmitCardActivationParams,
+  deps?: ServerTransactionDeps
+): Promise<{
   success: boolean;
   request?: CardActivationRequest;
+  notificationWarning?: string;
   error?: string;
   statusCode?: number;
 }> {
@@ -7700,7 +7883,9 @@ export async function submitCardActivationRequest(params: SubmitCardActivationPa
       return { success: false, statusCode: 400, error: 'Please enter a valid Monvera card activation code (at least 4 characters).' };
     }
 
-    if (!isFirebaseAdminConfigured()) {
+    const adminConfigured = deps?.isAdminConfigured ? deps.isAdminConfigured() : isFirebaseAdminConfigured();
+    const fs = deps?.firestore || adminFirestore;
+    if (!adminConfigured && !deps?.firestore) {
       return {
         success: false,
         statusCode: 503,
@@ -7717,7 +7902,7 @@ export async function submitCardActivationRequest(params: SubmitCardActivationPa
     // Idempotency check for network retry with the same requestId
     if (sanitizedRequestId) {
       try {
-        const existingDoc = await adminFirestore.collection('card_activation_requests').doc(requestId).get();
+        const existingDoc = await fs.collection('card_activation_requests').doc(requestId).get();
         if (existingDoc.exists) {
           const existingReq = { ...(existingDoc.data() as CardActivationRequest), id: existingDoc.id };
           if (existingReq.userId !== userId) {
@@ -7744,7 +7929,7 @@ export async function submitCardActivationRequest(params: SubmitCardActivationPa
     }
 
     // Prevent duplicate pending or post-activation submissions
-    const existingStatus = await getCustomerCardActivationStatus(userId);
+    const existingStatus = await getCustomerCardActivationStatus(userId, deps);
     const activatedReq = existingStatus.requests.find((r) => r.status === 'ACTIVATED');
     if (activatedReq) {
       return {
@@ -7770,16 +7955,18 @@ export async function submitCardActivationRequest(params: SubmitCardActivationPa
     let customerName = (params.customerName || '').trim() || 'Monvera Client';
     let customerAccountNumber = (params.customerAccountNumber || '').trim() || 'Unavailable';
     let customerEmail: string | undefined = params.customerEmail?.trim() || undefined;
+    let customerPhone: string | undefined;
     let foundFirestoreUser = false;
 
     try {
-      const uSnap = await adminFirestore.collection('users').doc(userId).get();
+      const uSnap = await fs.collection('users').doc(userId).get();
       if (uSnap.exists) {
         foundFirestoreUser = true;
         const uData = uSnap.data() as any;
         customerName = `${uData.firstName || ''} ${uData.lastName || ''}`.trim() || uData.fullName || uData.kycFullName || customerName;
         customerAccountNumber = uData.permanentAccountNumber || uData.accountNumber || customerAccountNumber;
         if (uData.email) customerEmail = uData.email;
+        if (uData.phone) customerPhone = uData.phone;
       }
     } catch (e) {
       console.warn('[submitCardActivationRequest] Error reading user doc:', e);
@@ -7795,6 +7982,9 @@ export async function submitCardActivationRequest(params: SubmitCardActivationPa
       }
       if ((!foundFirestoreUser || !customerEmail) && memUser.email) {
         customerEmail = memUser.email;
+      }
+      if (!customerPhone && memUser.phone) {
+        customerPhone = memUser.phone;
       }
     }
 
@@ -7813,7 +8003,7 @@ export async function submitCardActivationRequest(params: SubmitCardActivationPa
 
     // Save permanently to Firestore; never report success if write fails
     try {
-      await adminFirestore.collection('card_activation_requests').doc(requestId).set(newRequest);
+      await fs.collection('card_activation_requests').doc(requestId).set(newRequest);
     } catch (fsErr: any) {
       console.error('[submitCardActivationRequest] Firestore write failed:', fsErr?.message || fsErr);
       return {
@@ -7825,36 +8015,79 @@ export async function submitCardActivationRequest(params: SubmitCardActivationPa
 
     // Update runtime cache only after Firestore persistence succeeds
     db.cardActivationRequests.set(requestId, newRequest);
-    invalidateAdminQueueReadCache('card_activation_requests');
+    invalidateAdminQueueReadCache('card_activation_requests', fs);
 
-    // Create deterministic notification for customer
-    await persistCustomerNotification({
-      id: `notif_card_act_sub_${requestId}`,
-      userId,
-      title: 'Debit Card Activation Submitted',
-      message: `Your debit card activation request (${activationCode}) has been submitted. Status: Pending verification.`,
-      type: 'SECURITY',
-      severity: 'info',
-      createdAt: nowIso,
-      referenceId: requestId,
-      actionModal: 'withdraw',
-      actionSection: 'ACTIVATION',
-      actionRecordId: requestId,
-      metadata: {
+    const notifId = `notif_card_act_sub_${requestId}`;
+    const maskedAcc = maskAccountNumber(customerAccountNumber);
+    const persistNotif = deps?.persistNotificationDetailed || persistCustomerNotificationDetailed;
+    const dispatcher = deps?.notificationDispatcher || serverNotificationDispatcher;
+    const notifWarnings: string[] = [];
+
+    try {
+      const notifRes = await persistNotif(
+        {
+          id: notifId,
+          userId,
+          title: 'Debit Card Activation Submitted',
+          message: `Your debit card activation request (${activationCode}) has been submitted. Status: Pending verification.`,
+          type: 'SECURITY',
+          severity: 'info',
+          createdAt: nowIso,
+          referenceId: requestId,
+          actionModal: 'withdraw',
+          actionSection: 'ACTIVATION',
+          actionRecordId: requestId,
+          metadata: {
+            category: 'SECURITY',
+            eventType: 'CARD_ACTIVATION_SUBMITTED',
+            customerName,
+            accountNumberMasked: maskedAcc,
+            requestType: 'Debit Card Activation',
+            status: 'PENDING',
+            cardBrand: newRequest.cardBrand,
+            date: nowIso,
+          },
+        },
+        { firestore: fs, isAdminConfigured: () => adminConfigured || Boolean(deps?.firestore) }
+      );
+      if (!notifRes.persistedToFirestore) {
+        notifWarnings.push(notifRes.error || 'In-app notification persistence incomplete');
+      }
+    } catch (notifErr: any) {
+      notifWarnings.push(notifErr?.message || String(notifErr));
+    }
+
+    try {
+      await dispatcher.dispatch({
+        transactionId: notifId,
+        referenceNumber: requestId,
+        eventKey: notifId,
+        type: 'SECURITY',
         category: 'SECURITY',
-        eventType: 'CARD_ACTIVATION_SUBMITTED',
-        customerName,
-        accountNumberMasked: maskAccountNumber(customerAccountNumber),
-        requestType: 'Debit Card Activation',
-        status: 'PENDING',
-        cardBrand: newRequest.cardBrand,
-        date: nowIso,
-      },
-    });
+        userId,
+        title: 'Debit Card Activation Submitted',
+        body: `Your Monvera debit card activation request has been submitted for verification. Ref: ${requestId}.`,
+        direction: 'INFO',
+        actionUrl: '/dashboard?view=cards&actionModal=withdraw&actionSection=ACTIVATION',
+        actionModal: 'withdraw',
+        actionSection: 'ACTIVATION',
+        accountMasked: maskedAcc,
+        recipientName: customerName,
+        ...(customerEmail ? { recipientEmail: customerEmail } : {}),
+        ...(customerPhone ? { recipientPhone: customerPhone } : {}),
+      });
+    } catch (pushErr: any) {
+      notifWarnings.push(`push: ${pushErr?.message || String(pushErr)}`);
+    }
+
+    if (notifWarnings.length > 0) {
+      console.warn(`[submitCardActivationRequest] Committed ${requestId}, notification warning:`, notifWarnings.join('; '));
+    }
 
     return {
       success: true,
       request: newRequest,
+      ...(notifWarnings.length > 0 ? { notificationWarning: notifWarnings.join('; ') } : {}),
     };
   } catch (err: any) {
     console.error('[submitCardActivationRequest Error]:', err);
@@ -7866,12 +8099,17 @@ export async function submitCardActivationRequest(params: SubmitCardActivationPa
   }
 }
 
-export async function getCustomerCardActivationStatus(userId: string): Promise<{
+export async function getCustomerCardActivationStatus(
+  userId: string,
+  deps?: ServerTransactionDeps
+): Promise<{
   success: boolean;
   latestRequest: CardActivationRequest | null;
   requests: CardActivationRequest[];
 }> {
-  if (!isFirebaseAdminConfigured()) {
+  const adminConfigured = deps?.isAdminConfigured ? deps.isAdminConfigured() : isFirebaseAdminConfigured();
+  const fs = deps?.firestore || adminFirestore;
+  if (!adminConfigured && !deps?.firestore) {
     throw Object.assign(
       new Error('Database service unavailable: cannot retrieve card activation status.'),
       { statusCode: 503 }
@@ -7879,7 +8117,7 @@ export async function getCustomerCardActivationStatus(userId: string): Promise<{
   }
 
   try {
-    const snap = await adminFirestore
+    const snap = await fs
       .collection('card_activation_requests')
       .where('userId', '==', userId)
       .get();
@@ -7955,10 +8193,19 @@ export async function getAllCardActivationRequestsAdmin(
 
 export async function approveCardActivationRequest(
   adminId: string,
-  requestId: string
-): Promise<{ success: boolean; request?: CardActivationRequest; error?: string; statusCode?: number }> {
+  requestId: string,
+  deps?: ServerTransactionDeps
+): Promise<{
+  success: boolean;
+  request?: CardActivationRequest;
+  notificationWarning?: string;
+  error?: string;
+  statusCode?: number;
+}> {
   try {
-    if (!isFirebaseAdminConfigured()) {
+    const adminConfigured = deps?.isAdminConfigured ? deps.isAdminConfigured() : isFirebaseAdminConfigured();
+    const fs = deps?.firestore || adminFirestore;
+    if (!adminConfigured && !deps?.firestore) {
       return {
         success: false,
         statusCode: 503,
@@ -7970,7 +8217,7 @@ export async function approveCardActivationRequest(
     const nowIso = new Date().toISOString();
 
     try {
-      const docRef = adminFirestore.collection('card_activation_requests').doc(requestId);
+      const docRef = fs.collection('card_activation_requests').doc(requestId);
       const snap = await docRef.get();
       if (snap.exists) {
         existingReq = { ...(snap.data() as CardActivationRequest), id: snap.id };
@@ -7993,7 +8240,7 @@ export async function approveCardActivationRequest(
     }
 
     // Prevent activating a second request if customer already has an active request
-    const customerStatus = await getCustomerCardActivationStatus(existingReq.userId);
+    const customerStatus = await getCustomerCardActivationStatus(existingReq.userId, deps);
     const otherActivated = customerStatus.requests.find((r) => r.id !== requestId && r.status === 'ACTIVATED');
     if (otherActivated) {
       return { success: false, statusCode: 400, error: 'This customer already has an activated debit card request.' };
@@ -8015,7 +8262,7 @@ export async function approveCardActivationRequest(
 
     // Update in Firestore (full document replace clears prior rejection metadata if re-approved)
     try {
-      await adminFirestore.collection('card_activation_requests').doc(requestId).set(updatedReq);
+      await fs.collection('card_activation_requests').doc(requestId).set(updatedReq);
     } catch (fsErr: any) {
       console.error('[approveCardActivationRequest Firestore write error]:', fsErr?.message || fsErr);
       return { success: false, statusCode: 503, error: 'Failed to persist card activation approval to database.' };
@@ -8023,7 +8270,7 @@ export async function approveCardActivationRequest(
 
     // Update in memory only after Firestore write succeeds
     db.cardActivationRequests.set(requestId, updatedReq);
-    invalidateAdminQueueReadCache('card_activation_requests');
+    invalidateAdminQueueReadCache('card_activation_requests', fs);
 
     // Record Admin Audit Log
     const auditId = `aud_${Date.now()}_approve_card_act_${Math.random().toString(36).substring(2, 6)}`;
@@ -8041,34 +8288,91 @@ export async function approveCardActivationRequest(
       result: 'SUCCESS' as const,
     };
     db.auditLogs.unshift(auditEntry);
-    adminFirestore.collection('audit_logs').doc(auditId).set(auditEntry).catch(() => {});
+    fs.collection('audit_logs').doc(auditId).set(auditEntry).catch(() => {});
 
-    // Create deterministic Notification for customer
-    await persistCustomerNotification({
-      id: `notif_card_act_app_${requestId}`,
-      userId: updatedReq.userId,
-      title: 'Debit Card Activated for Withdrawal',
-      message: 'Your debit card activation request has been approved and is now Activated for instant withdrawals.',
-      type: 'SECURITY',
-      severity: 'success',
-      createdAt: nowIso,
-      referenceId: requestId,
-      actionModal: 'withdraw',
-      actionSection: 'ACTIVATION',
-      actionRecordId: requestId,
-      metadata: {
+    let contactEmail: string | undefined = updatedReq.customerEmail;
+    let contactPhone: string | undefined;
+    try {
+      const uSnap = await fs.collection('users').doc(updatedReq.userId).get();
+      if (uSnap.exists) {
+        const uData = uSnap.data() as any;
+        if (!contactEmail && uData?.email) contactEmail = uData.email;
+        if (uData?.phone) contactPhone = uData.phone;
+      }
+    } catch {}
+
+    const notifId = `notif_card_act_app_${requestId}`;
+    const maskedAcc = maskAccountNumber(updatedReq.customerAccountNumber);
+    const persistNotif = deps?.persistNotificationDetailed || persistCustomerNotificationDetailed;
+    const dispatcher = deps?.notificationDispatcher || serverNotificationDispatcher;
+    const notifWarnings: string[] = [];
+
+    try {
+      const notifRes = await persistNotif(
+        {
+          id: notifId,
+          userId: updatedReq.userId,
+          title: 'Debit Card Activated for Withdrawal',
+          message: 'Your debit card activation request has been approved and is now Activated for instant withdrawals.',
+          type: 'SECURITY',
+          severity: 'success',
+          createdAt: nowIso,
+          referenceId: requestId,
+          actionModal: 'withdraw',
+          actionSection: 'ACTIVATION',
+          actionRecordId: requestId,
+          metadata: {
+            category: 'SECURITY',
+            eventType: 'CARD_ACTIVATION_APPROVED',
+            customerName: updatedReq.customerName,
+            accountNumberMasked: maskedAcc,
+            requestType: 'Debit Card Activation',
+            status: 'ACTIVATED',
+            cardBrand: updatedReq.cardBrand,
+            date: nowIso,
+          },
+        },
+        { firestore: fs, isAdminConfigured: () => adminConfigured || Boolean(deps?.firestore) }
+      );
+      if (!notifRes.persistedToFirestore) {
+        notifWarnings.push(notifRes.error || 'In-app notification persistence incomplete');
+      }
+    } catch (notifErr: any) {
+      notifWarnings.push(notifErr?.message || String(notifErr));
+    }
+
+    try {
+      await dispatcher.dispatch({
+        transactionId: notifId,
+        referenceNumber: requestId,
+        eventKey: notifId,
+        type: 'SECURITY',
         category: 'SECURITY',
-        eventType: 'CARD_ACTIVATION_APPROVED',
-        customerName: updatedReq.customerName,
-        accountNumberMasked: maskAccountNumber(updatedReq.customerAccountNumber),
-        requestType: 'Debit Card Activation',
-        status: 'ACTIVATED',
-        cardBrand: updatedReq.cardBrand,
-        date: nowIso,
-      },
-    });
+        userId: updatedReq.userId,
+        title: 'Debit Card Activated for Withdrawal',
+        body: 'Your debit card activation request has been approved and is now Activated for instant withdrawals.',
+        direction: 'INFO',
+        actionUrl: '/dashboard?view=cards&actionModal=withdraw&actionSection=ACTIVATION',
+        actionModal: 'withdraw',
+        actionSection: 'ACTIVATION',
+        accountMasked: maskedAcc,
+        recipientName: updatedReq.customerName,
+        ...(contactEmail ? { recipientEmail: contactEmail } : {}),
+        ...(contactPhone ? { recipientPhone: contactPhone } : {}),
+      });
+    } catch (pushErr: any) {
+      notifWarnings.push(`push: ${pushErr?.message || String(pushErr)}`);
+    }
 
-    return { success: true, request: updatedReq };
+    if (notifWarnings.length > 0) {
+      console.warn(`[approveCardActivationRequest] Approved ${requestId}, notification warning:`, notifWarnings.join('; '));
+    }
+
+    return {
+      success: true,
+      request: updatedReq,
+      ...(notifWarnings.length > 0 ? { notificationWarning: notifWarnings.join('; ') } : {}),
+    };
   } catch (err: any) {
     console.error('[approveCardActivationRequest Error]:', err);
     return {
@@ -8082,10 +8386,19 @@ export async function approveCardActivationRequest(
 export async function rejectCardActivationRequest(
   adminId: string,
   requestId: string,
-  reason?: string
-): Promise<{ success: boolean; request?: CardActivationRequest; error?: string; statusCode?: number }> {
+  reason?: string,
+  deps?: ServerTransactionDeps
+): Promise<{
+  success: boolean;
+  request?: CardActivationRequest;
+  notificationWarning?: string;
+  error?: string;
+  statusCode?: number;
+}> {
   try {
-    if (!isFirebaseAdminConfigured()) {
+    const adminConfigured = deps?.isAdminConfigured ? deps.isAdminConfigured() : isFirebaseAdminConfigured();
+    const fs = deps?.firestore || adminFirestore;
+    if (!adminConfigured && !deps?.firestore) {
       return {
         success: false,
         statusCode: 503,
@@ -8097,7 +8410,7 @@ export async function rejectCardActivationRequest(
     const nowIso = new Date().toISOString();
 
     try {
-      const docRef = adminFirestore.collection('card_activation_requests').doc(requestId);
+      const docRef = fs.collection('card_activation_requests').doc(requestId);
       const snap = await docRef.get();
       if (snap.exists) {
         existingReq = { ...(snap.data() as CardActivationRequest), id: snap.id };
@@ -8137,7 +8450,7 @@ export async function rejectCardActivationRequest(
 
     // Update in Firestore; never report success if write fails
     try {
-      await adminFirestore.collection('card_activation_requests').doc(requestId).set(updatedReq, { merge: true });
+      await fs.collection('card_activation_requests').doc(requestId).set(updatedReq, { merge: true });
     } catch (fsErr: any) {
       console.error('[rejectCardActivationRequest Firestore write error]:', fsErr?.message || fsErr);
       return { success: false, statusCode: 503, error: 'Failed to persist card activation rejection to database.' };
@@ -8145,7 +8458,7 @@ export async function rejectCardActivationRequest(
 
     // Update in memory only after Firestore write succeeds
     db.cardActivationRequests.set(requestId, updatedReq);
-    invalidateAdminQueueReadCache('card_activation_requests');
+    invalidateAdminQueueReadCache('card_activation_requests', fs);
 
     // Record Admin Audit Log
     const auditId = `aud_${Date.now()}_reject_card_act_${Math.random().toString(36).substring(2, 6)}`;
@@ -8163,35 +8476,92 @@ export async function rejectCardActivationRequest(
       result: 'SUCCESS' as const,
     };
     db.auditLogs.unshift(auditEntry);
-    adminFirestore.collection('audit_logs').doc(auditId).set(auditEntry).catch(() => {});
+    fs.collection('audit_logs').doc(auditId).set(auditEntry).catch(() => {});
 
-    // Create deterministic Notification for customer
-    await persistCustomerNotification({
-      id: `notif_card_act_rej_${requestId}`,
-      userId: updatedReq.userId,
-      title: 'Debit Card Activation Rejected',
-      message: `Your debit card activation request was rejected. Reason: ${rejectionReason}`,
-      type: 'SECURITY',
-      severity: 'warning',
-      createdAt: nowIso,
-      referenceId: requestId,
-      actionModal: 'withdraw',
-      actionSection: 'ACTIVATION',
-      actionRecordId: requestId,
-      metadata: {
+    let contactEmail: string | undefined = updatedReq.customerEmail;
+    let contactPhone: string | undefined;
+    try {
+      const uSnap = await fs.collection('users').doc(updatedReq.userId).get();
+      if (uSnap.exists) {
+        const uData = uSnap.data() as any;
+        if (!contactEmail && uData?.email) contactEmail = uData.email;
+        if (uData?.phone) contactPhone = uData.phone;
+      }
+    } catch {}
+
+    const notifId = `notif_card_act_rej_${requestId}`;
+    const maskedAcc = maskAccountNumber(updatedReq.customerAccountNumber);
+    const persistNotif = deps?.persistNotificationDetailed || persistCustomerNotificationDetailed;
+    const dispatcher = deps?.notificationDispatcher || serverNotificationDispatcher;
+    const notifWarnings: string[] = [];
+
+    try {
+      const notifRes = await persistNotif(
+        {
+          id: notifId,
+          userId: updatedReq.userId,
+          title: 'Debit Card Activation Rejected',
+          message: `Your debit card activation request was rejected. Reason: ${rejectionReason}`,
+          type: 'SECURITY',
+          severity: 'warning',
+          createdAt: nowIso,
+          referenceId: requestId,
+          actionModal: 'withdraw',
+          actionSection: 'ACTIVATION',
+          actionRecordId: requestId,
+          metadata: {
+            category: 'SECURITY',
+            eventType: 'CARD_ACTIVATION_REJECTED',
+            customerName: updatedReq.customerName,
+            accountNumberMasked: maskedAcc,
+            requestType: 'Debit Card Activation',
+            status: 'REJECTED',
+            reason: rejectionReason,
+            cardBrand: updatedReq.cardBrand,
+            date: nowIso,
+          },
+        },
+        { firestore: fs, isAdminConfigured: () => adminConfigured || Boolean(deps?.firestore) }
+      );
+      if (!notifRes.persistedToFirestore) {
+        notifWarnings.push(notifRes.error || 'In-app notification persistence incomplete');
+      }
+    } catch (notifErr: any) {
+      notifWarnings.push(notifErr?.message || String(notifErr));
+    }
+
+    try {
+      await dispatcher.dispatch({
+        transactionId: notifId,
+        referenceNumber: requestId,
+        eventKey: notifId,
+        type: 'SECURITY',
         category: 'SECURITY',
-        eventType: 'CARD_ACTIVATION_REJECTED',
-        customerName: updatedReq.customerName,
-        accountNumberMasked: maskAccountNumber(updatedReq.customerAccountNumber),
-        requestType: 'Debit Card Activation',
-        status: 'REJECTED',
-        reason: rejectionReason,
-        cardBrand: updatedReq.cardBrand,
-        date: nowIso,
-      },
-    });
+        userId: updatedReq.userId,
+        title: 'Debit Card Activation Rejected',
+        body: `Your debit card activation request was rejected. Reason: ${rejectionReason}`,
+        direction: 'INFO',
+        actionUrl: '/dashboard?view=cards&actionModal=withdraw&actionSection=ACTIVATION',
+        actionModal: 'withdraw',
+        actionSection: 'ACTIVATION',
+        accountMasked: maskedAcc,
+        recipientName: updatedReq.customerName,
+        ...(contactEmail ? { recipientEmail: contactEmail } : {}),
+        ...(contactPhone ? { recipientPhone: contactPhone } : {}),
+      });
+    } catch (pushErr: any) {
+      notifWarnings.push(`push: ${pushErr?.message || String(pushErr)}`);
+    }
 
-    return { success: true, request: updatedReq };
+    if (notifWarnings.length > 0) {
+      console.warn(`[rejectCardActivationRequest] Rejected ${requestId}, notification warning:`, notifWarnings.join('; '));
+    }
+
+    return {
+      success: true,
+      request: updatedReq,
+      ...(notifWarnings.length > 0 ? { notificationWarning: notifWarnings.join('; ') } : {}),
+    };
   } catch (err: any) {
     console.error('[rejectCardActivationRequest Error]:', err);
     return {
