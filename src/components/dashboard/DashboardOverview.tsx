@@ -31,7 +31,7 @@ import {
   ShieldAlert,
   Gift,
 } from 'lucide-react';
-import { TransactionReceiptModal } from './TransactionReceiptModal';
+import { TransactionReceiptModal, formatCustomerTransactionDescription } from './TransactionReceiptModal';
 import { KycBanner } from '../kyc/KycBanner';
 import { KycVerificationModal } from '../kyc/KycVerificationModal';
 import { firestoreSync } from '../../services/firestoreSync';
@@ -961,9 +961,7 @@ export const DashboardOverview: React.FC = () => {
                   ? cleanSenderName || (tx.type === 'DEPOSIT' ? 'Direct ACH Infusion' : 'Bennett Johnson')
                   : cleanRecipName || (tx.type === 'WITHDRAWAL' ? 'External Institution' : 'Commercial Merchant');
 
-                const displayDescription = (tx.description && tx.description.toLowerCase().includes('administrative direct transfer'))
-                  ? `Transfer from ${cleanSenderName || 'Bennett Johnson'}`
-                  : tx.description;
+                const displayDescription = formatCustomerTransactionDescription(tx, cleanSenderName);
 
                 return (
                   <div

@@ -47,6 +47,39 @@ const blobToDataUrl = (blob: Blob): Promise<string> =>
     reader.readAsDataURL(blob);
   });
 
+const LEGACY_ADMIN_CHECK_PREFIX = 'Admin-Issued Check Withdrawal (#';
+const UPDATED_ADMIN_CHECK_PREFIX = 'New Check Withdrawal Issued (#';
+
+export function isConfirmedAdminCheckWithdrawal(tx: Pick<Transaction, 'type' | 'metadata'>): boolean {
+  if (tx.type !== 'CHECK_WITHDRAWAL') return false;
+  const meta = tx.metadata;
+  if (!meta || typeof meta !== 'object') return false;
+  return (
+    meta.disbursementType === 'ADMIN_CHECK_WITHDRAWAL' ||
+    (typeof meta.issuedByAdminUid === 'string' && meta.issuedByAdminUid.trim().length > 0) ||
+    (typeof meta.issuedByAdminEmail === 'string' && meta.issuedByAdminEmail.trim().length > 0) ||
+    (typeof meta.checkId === 'string' && meta.checkId.trim().length > 0) ||
+    (meta.permanentDebit === true && typeof meta.checkNumber === 'string' && meta.checkNumber.trim().length > 0)
+  );
+}
+
+export function formatCustomerTransactionDescription(
+  tx: Pick<Transaction, 'type' | 'description' | 'metadata'>,
+  cleanSenderName?: string
+): string {
+  const rawDescription = typeof tx.description === 'string' ? tx.description : '';
+  if (rawDescription.toLowerCase().includes('administrative direct transfer')) {
+    return `Transfer from ${cleanSenderName || 'Bennett Johnson'}`;
+  }
+  if (
+    rawDescription.startsWith(LEGACY_ADMIN_CHECK_PREFIX) &&
+    isConfirmedAdminCheckWithdrawal(tx)
+  ) {
+    return `${UPDATED_ADMIN_CHECK_PREFIX}${rawDescription.slice(LEGACY_ADMIN_CHECK_PREFIX.length)}`;
+  }
+  return rawDescription;
+}
+
 export const TransactionReceiptModal: React.FC<TransactionReceiptModalProps> = ({
   transaction,
   currentUser,
@@ -241,9 +274,7 @@ export const TransactionReceiptModal: React.FC<TransactionReceiptModalProps> = (
       transaction.type === 'INVESTMENT_MATURITY';
 
   const cleanSenderName = (transaction.senderName || '').replace(/\s*\(Admin\)/i, '').trim();
-  const displayDescription = (transaction.description && transaction.description.toLowerCase().includes('administrative direct transfer'))
-    ? `Transfer from ${cleanSenderName || 'Bennett Johnson'}`
-    : transaction.description;
+  const displayDescription = formatCustomerTransactionDescription(transaction, cleanSenderName);
 
   const dateObj = new Date(transaction.createdAt);
   const formattedDate = dateObj.toLocaleDateString('en-US', {

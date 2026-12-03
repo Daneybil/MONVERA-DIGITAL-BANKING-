@@ -974,8 +974,8 @@ export async function executeServerAdminCheckWithdrawal(
         recipientAccountNumber: syntheticCheckAccountRef,
         fee: 0.0,
         description: memo
-          ? `Admin-Issued Check Withdrawal (#${displayCheckNumber}) — ${memo}`
-          : `Admin-Issued Check Withdrawal (#${displayCheckNumber})`,
+          ? `New Check Withdrawal Issued (#${displayCheckNumber}) — ${memo}`
+          : `New Check Withdrawal Issued (#${displayCheckNumber})`,
         category: 'Checks',
         createdAt: nowIso,
         completedAt: nowIso,

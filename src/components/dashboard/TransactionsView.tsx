@@ -28,7 +28,7 @@ import {
   RotateCcw,
   AlertCircle,
 } from 'lucide-react';
-import { TransactionReceiptModal } from './TransactionReceiptModal';
+import { TransactionReceiptModal, formatCustomerTransactionDescription } from './TransactionReceiptModal';
 import { auth } from '../../services/firebase';
 
 type DateFilterPreset = 'all' | 'today' | 'this_week' | 'this_month' | 'prev_month' | 'custom';
@@ -635,7 +635,7 @@ export const TransactionsView: React.FC = () => {
         flowClass.flowKind,
         flowClass.isInternalTransfer ? 'INTERNAL_TRANSFER' : t.type,
         t.category,
-        `"${t.description.replace(/"/g, '""')}"`,
+        `"${formatCustomerTransactionDescription(t, (t.senderName || '').replace(/\s*\(Admin\)/i, '').trim()).replace(/"/g, '""')}"`,
         `"${party.replace(/"/g, '""')}"`,
         flowClass.isInternalTransfer
           ? t.amount.toFixed(2)
@@ -974,9 +974,7 @@ export const TransactionsView: React.FC = () => {
                 ? cleanSenderName || (tx.type === 'DEPOSIT' ? 'Direct ACH Infusion' : 'Bennett Johnson')
                 : cleanRecipName || (tx.type === 'WITHDRAWAL' ? 'External Financial Institution' : 'Commercial Merchant');
 
-              const displayDescription = (tx.description && tx.description.toLowerCase().includes('administrative direct transfer'))
-                ? `Transfer from ${cleanSenderName || 'Bennett Johnson'}`
-                : tx.description;
+              const displayDescription = formatCustomerTransactionDescription(tx, cleanSenderName);
 
               return (
                 <div
