@@ -8,6 +8,7 @@ import {
   type WrittenOutboxBatchResult,
 } from './services/notificationOutbox';
 import { db } from './db';
+import { resolveAndMigrateAuthoritativeAccountInTransaction } from './accountMigration';
 import {
   BalanceMetrics,
   BankAccount,
@@ -722,6 +723,7 @@ export async function executeServerWireCheckWithdrawal(
   let finalMetrics: BalanceMetrics | null = null;
   let isDuplicate = false;
   let outboxWriteResult: WrittenOutboxBatchResult | null = null;
+  let abortedConflict: string | null = null;
 
   try {
     await firestore.runTransaction(async (transaction) => {
@@ -730,6 +732,7 @@ export async function executeServerWireCheckWithdrawal(
       finalTx = null;
       finalMetrics = null;
       outboxWriteResult = null;
+      abortedConflict = null;
 
       // ALL READS MUST PRECEDE ALL WRITES
       const [idempSnap, userSnap, accSnap] = await Promise.all([
@@ -811,8 +814,38 @@ export async function executeServerWireCheckWithdrawal(
         );
       }
 
-      // 3. Validate authoritative account & source sub-account exist
-      if (!accSnap.exists) {
+      // 3. Resolve authoritative account (migrating owned legacy PAN doc atomically if needed)
+      const migrationRes = await resolveAndMigrateAuthoritativeAccountInTransaction({
+        transaction,
+        fs: firestore,
+        userId: customerUid,
+        nowIso: new Date().toISOString(),
+        prefetchedUserSnap: userSnap,
+        prefetchedUidAccSnap: accSnap,
+        fallbackAccountNumber: uData.permanentAccountNumber || uData.accountNumber,
+        fallbackEmail: uData.email,
+        operationContext: 'wire_check_withdrawal',
+        actorUid: customerUid,
+        actorEmail: uData.email,
+      });
+
+      if (migrationRes.status === 'CONFLICT') {
+        migrationRes.applyConflictFlagsInTransaction(transaction);
+        abortedConflict =
+          migrationRes.conflictReason ||
+          'Conflicting positive balances require manual reconciliation before submitting a Wire Check withdrawal.';
+        return;
+      }
+
+      if (migrationRes.status === 'OWNERSHIP_REJECTED') {
+        throw new WireCheckError(
+          403,
+          'LEGACY_OWNERSHIP_VERIFICATION_FAILED',
+          migrationRes.ownershipError || 'Legacy account ownership verification failed.'
+        );
+      }
+
+      if (migrationRes.status === 'MISSING' || !migrationRes.authoritativeData) {
         throw new WireCheckError(
           404,
           'ACCOUNT_NOT_FOUND',
@@ -820,7 +853,7 @@ export async function executeServerWireCheckWithdrawal(
         );
       }
 
-      const aData = accSnap.data() || {};
+      const aData = migrationRes.authoritativeData;
       const {
         accountsList,
         hasChecking,
@@ -1036,10 +1069,12 @@ export async function executeServerWireCheckWithdrawal(
           userId: customerUid,
           permanentAccountNumber: customerAccountNumber,
           ...finalMetrics,
+          ...migrationRes.uidMigrationFields,
           updatedAt: nowIso,
         },
         { merge: true }
       );
+      migrationRes.applyLegacyRetirementInTransaction(transaction);
       transaction.set(txRef, finalTx);
       transaction.set(wireCheckReqRef, finalRequest);
       transaction.set(idempRef, {
@@ -1058,6 +1093,14 @@ export async function executeServerWireCheckWithdrawal(
         wireCheckSubmitOutboxBatch
       );
     });
+    if (abortedConflict) {
+      return {
+        success: false,
+        statusCode: 409,
+        errorCode: 'ACCOUNT_RECONCILIATION_REQUIRED',
+        error: abortedConflict,
+      };
+    }
   } catch (err: any) {
     if (err instanceof WireCheckError) {
       return {

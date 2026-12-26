@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useAuth } from '../../context/AuthContext';
+import { useAuth, clearIntendedGrantView, setIntendedGrantView } from '../../context/AuthContext';
 import { MonveraLogo } from '../common/MonveraLogo';
 import { PWAInstallButton } from '../pwa/PWAInstallButton';
 import officeHeroImage from '../../assets/images/monvera_office_hero_1787152640128.jpg';
@@ -35,6 +35,17 @@ export const HeroSection: React.FC = () => {
 
   const handleHowItWorksClick = () => {
     setCurrentView('how-it-works');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleExploreGrantClick = () => {
+    if (currentUser) {
+      clearIntendedGrantView();
+      setCurrentView('grants');
+    } else {
+      setIntendedGrantView();
+      setCurrentView('login');
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -156,12 +167,32 @@ export const HeroSection: React.FC = () => {
           </div>
 
           {/* Secondary Prominent App Download CTA */}
-          <div id="hero-download-app-wrapper" className="mt-5 w-full max-w-sm sm:max-w-md mx-auto flex flex-col items-center">
+          <div id="hero-download-app-wrapper" className="mt-5 w-full max-w-sm sm:max-w-md mx-auto flex flex-col items-center gap-3.5">
             <PWAInstallButton
               variant="hero"
               label="Download Monvera App"
               sublabel="Enjoy easier access to your banking."
             />
+
+            <div className="w-full max-w-sm flex flex-col items-center gap-1.5">
+              <button
+                id="hero-explore-grant-btn"
+                type="button"
+                onClick={handleExploreGrantClick}
+                className="group relative overflow-hidden w-full min-h-[48px] inline-flex items-center justify-center gap-2.5 px-5 py-3 text-xs sm:text-sm font-extrabold tracking-wide uppercase text-white bg-gradient-to-b from-slate-800 via-slate-900 to-slate-950 hover:from-slate-700 hover:via-slate-850 hover:to-slate-950 rounded-xl border border-amber-400/50 border-b-[4px] border-b-black shadow-lg hover:shadow-xl hover:border-amber-300/70 active:translate-y-1 active:border-b-[1px] active:shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#FAF7F2] transition-all duration-200 cursor-pointer select-none"
+              >
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-amber-300/18 to-transparent motion-safe:animate-pulse"
+                />
+                <Gift className="relative z-10 w-4 h-4 text-amber-300 shrink-0 transition-transform duration-200 group-hover:scale-105" />
+                <span className="relative z-10">EXPLORE MONVERA GRANT</span>
+                <ArrowRight className="relative z-10 w-4 h-4 text-emerald-400 shrink-0 transition-transform duration-200 group-hover:translate-x-0.5" />
+              </button>
+              <p className="text-xs font-medium text-slate-700 leading-snug">
+                Discover grant opportunities and apply.
+              </p>
+            </div>
           </div>
         </div>
 

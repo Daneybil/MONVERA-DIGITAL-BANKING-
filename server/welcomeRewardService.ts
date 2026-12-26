@@ -8,6 +8,7 @@ import {
   writePreparedNotificationOutboxBatchInTransaction,
   type WrittenOutboxBatchResult,
 } from './services/notificationOutbox';
+import { resolveAndMigrateAuthoritativeAccountInTransaction } from './accountMigration';
 
 export const WELCOME_REWARD_TARGET = 10000.0; // $10,000.00 in qualifying deposits
 export const WELCOME_REWARD_AMOUNT = 1000.0; // $1,000.00 one-time welcome reward
@@ -400,7 +401,34 @@ export async function evaluateAndProcessWelcomeReward(
         }
 
         // Eligible path: complete remaining READS before ANY transaction.set(...)
-        const accSnap = await transaction.get(accRef);
+        const migrationRes = await resolveAndMigrateAuthoritativeAccountInTransaction({
+          transaction,
+          fs,
+          userId,
+          nowIso,
+          prefetchedUserSnap: userSnap,
+          fallbackAccountNumber: txPan,
+          operationContext: 'welcome_reward_payout',
+          actorUid: userId,
+        });
+
+        if (migrationRes.status === 'CONFLICT') {
+          migrationRes.applyConflictFlagsInTransaction(transaction);
+          return {
+            action: 'CONFLICT' as const,
+            conflictReason:
+              migrationRes.conflictReason ||
+              'Conflicting positive balances detected; manual reconciliation required before crediting Welcome Reward.',
+          };
+        }
+
+        if (migrationRes.status === 'OWNERSHIP_REJECTED') {
+          throw new Error(
+            `LEGACY_OWNERSHIP_VERIFICATION_FAILED: ${
+              migrationRes.ownershipError || 'Legacy account ownership verification failed.'
+            }`
+          );
+        }
 
         let currentChecking = 0;
         let currentSavings = 0;
@@ -408,8 +436,8 @@ export async function evaluateAndProcessWelcomeReward(
         let currentAccrued = 0;
         let accountsList: BankAccount[] = [];
 
-        if (accSnap.exists) {
-          const d = accSnap.data()!;
+        if (migrationRes.authoritativeData) {
+          const d = migrationRes.authoritativeData;
           currentChecking = Number(d.checkingBalance ?? d.availableBalance ?? 0);
           currentSavings = Number(d.savingsBalance ?? d.savings ?? 0);
           currentInvested = Number(d.investedBalance ?? d.investmentBalance ?? 0);
@@ -525,7 +553,18 @@ export async function evaluateAndProcessWelcomeReward(
 
         // WRITE PHASE
         // 1. Commit balance updates to account document
-        transaction.set(accRef, { userId, ...finalMetrics, updatedAt: nowIso }, { merge: true });
+        transaction.set(
+          accRef,
+          {
+            userId,
+            ...(txPan ? { permanentAccountNumber: txPan } : {}),
+            ...finalMetrics,
+            ...migrationRes.uidMigrationFields,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+        migrationRes.applyLegacyRetirementInTransaction(transaction);
 
         // 2. Commit permanent transaction ledger record
         transaction.set(rewardTxRef, rewardTx, { merge: true });
@@ -541,6 +580,29 @@ export async function evaluateAndProcessWelcomeReward(
 
         return { action: 'NEWLY_PAID' as const, record: rewardRecord };
       });
+
+      if (txOutcome.action === 'CONFLICT') {
+        const remainingAmount = Math.max(0, Number((WELCOME_REWARD_TARGET - attemptQualifyingSum).toFixed(2)));
+        const progressPercentage = Math.min(
+          100,
+          Number(((attemptQualifyingSum / WELCOME_REWARD_TARGET) * 100).toFixed(1))
+        );
+        return {
+          userId,
+          rewardAmount: WELCOME_REWARD_AMOUNT,
+          targetAmount: WELCOME_REWARD_TARGET,
+          qualifyingDeposits: attemptQualifyingSum,
+          progressPercentage: attemptWasEligible ? 100 : progressPercentage,
+          remainingAmount: attemptWasEligible ? 0 : remainingAmount,
+          status: attemptWasEligible ? 'QUALIFIED' : 'IN_PROGRESS',
+          qualifyingDepositCount: attemptEligibleCount,
+          customerName,
+          permanentAccountNumber,
+          registrationDate,
+          updatedAt: attemptNowIso,
+          failureReason: `ACCOUNT_RECONCILIATION_REQUIRED: ${txOutcome.conflictReason}`,
+        };
+      }
 
       // Dispatch asynchronous customer notification only on newly committed payout
       if (txOutcome.action === 'NEWLY_PAID') {

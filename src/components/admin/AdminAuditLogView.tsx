@@ -29,8 +29,8 @@ export const AdminAuditLogView: React.FC<AdminAuditLogViewProps> = ({
   const filteredLogs = auditLogs.filter((log) => {
     const term = search.toLowerCase();
     const matchesSearch =
-      log.action.toLowerCase().includes(term) ||
-      log.adminName.toLowerCase().includes(term) ||
+      (log.action || '').toLowerCase().includes(term) ||
+      (log.adminName || '').toLowerCase().includes(term) ||
       (log.targetUserId && log.targetUserId.toLowerCase().includes(term)) ||
       (log.reason && log.reason.toLowerCase().includes(term)) ||
       (log.ipAddress && log.ipAddress.includes(term));
@@ -41,15 +41,16 @@ export const AdminAuditLogView: React.FC<AdminAuditLogViewProps> = ({
   });
 
   const exportAuditLogCsv = () => {
-    const headers = ['Timestamp', 'Log ID', 'Admin Name', 'Action', 'Target User ID', 'Reason', 'IP Address'];
+    const headers = ['Timestamp', 'Log ID', 'Admin Name', 'Action', 'Target User ID', 'Reason', 'IP Address', 'Result'];
     const rows = filteredLogs.map((l) => [
       new Date(l.timestamp).toISOString(),
       l.id,
-      `"${l.adminName.replace(/"/g, '""')}"`,
-      l.action,
+      `"${(l.adminName || 'System').replace(/"/g, '""')}"`,
+      l.action || '',
       l.targetUserId || '',
       `"${(l.reason || '').replace(/"/g, '""')}"`,
       l.ipAddress || '127.0.0.1',
+      l.result || 'SUCCESS',
     ]);
 
     const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
@@ -108,6 +109,16 @@ export const AdminAuditLogView: React.FC<AdminAuditLogViewProps> = ({
             <option value="TRANSACTION_STATUS_UPDATED">Transaction Status Changed</option>
             <option value="DEV_LIQUIDITY_DISBURSED">Sandbox Liquidity Disbursed</option>
             <option value="DEV_POOL_REPLENISHED">Sandbox Pool Replenished</option>
+            <option value="APPLICATION_SUBMITTED">Grant Application Submitted</option>
+            <option value="APPLICATION_UNDER_REVIEW">Grant Under Review</option>
+            <option value="APPLICATION_APPROVED">Grant Approved</option>
+            <option value="GRANT_AMOUNT_APPROVED">Grant Amount Approved</option>
+            <option value="APPLICATION_REJECTED">Grant Rejected</option>
+            <option value="DISBURSEMENT_HELD_UNFUNDED">Grant Held (Unfunded Reserve)</option>
+            <option value="PAYMENT_PROCESSING_STARTED">Grant Payment Processing</option>
+            <option value="GRANT_CREDITED">Grant Credited</option>
+            <option value="PAYMENT_STATUS_UPDATED">Grant Payment Status Updated</option>
+            <option value="ACCOUNT_RECONCILIATION_REQUIRED">Balance Reconciliation Required</option>
           </select>
         </div>
       </div>
@@ -193,10 +204,17 @@ export const AdminAuditLogView: React.FC<AdminAuditLogViewProps> = ({
 
                     {/* Status */}
                     <td className="p-4 text-center">
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                        <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                        Executed
-                      </span>
+                      {log.result === 'FAILED' ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                          <AlertTriangle className="w-3 h-3 text-rose-600" />
+                          Failed
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                          Executed
+                        </span>
+                      )}
                     </td>
                   </tr>
                 ))

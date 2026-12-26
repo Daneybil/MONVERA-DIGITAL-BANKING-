@@ -30,12 +30,15 @@ import {
   Banknote,
   ShieldAlert,
   Gift,
+  Percent,
+  RefreshCw,
 } from 'lucide-react';
 import { TransactionReceiptModal, formatCustomerTransactionDescription } from './TransactionReceiptModal';
 import { KycBanner } from '../kyc/KycBanner';
 import { KycVerificationModal } from '../kyc/KycVerificationModal';
 import { firestoreSync } from '../../services/firestoreSync';
 import { WelcomeRewardCard } from './WelcomeRewardCard';
+import { GrantProgrammeBanner } from './GrantProgrammeBanner';
 import { readCachedUserBalances } from '../../utils/balancePersistence';
 
 export interface OverviewTransactionClassification {
@@ -442,110 +445,194 @@ export const DashboardOverview: React.FC = () => {
         </div>
       )}
 
-      {/* --- HERO BALANCE CARD (EXPANDED LENGTH & BOLD HIGH-CONTRAST TYPOGRAPHY) --- */}
-      <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 p-7 sm:p-10 lg:p-12 text-white shadow-2xl border-4 border-slate-800">
-        <div className="absolute top-0 right-0 w-[30rem] h-[30rem] bg-emerald-500/15 rounded-full blur-3xl pointer-events-none" />
-        <div className="absolute bottom-0 left-0 w-80 h-80 bg-blue-500/10 rounded-full blur-3xl pointer-events-none" />
-        
-        <div className="relative z-10 space-y-8">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-3 text-sm font-mono font-black text-slate-200 uppercase tracking-widest">
-              <span>Total Net Worth / Balance</span>
+      {/* --- TOTAL NET WORTH / BALANCE (SOFT ICE-BLUE & PEARL INSTITUTIONAL BANKING SECTION) --- */}
+      <section
+        id="monvera-net-worth-section"
+        aria-label="Total Net Worth and Balance"
+        className="rounded-xl bg-gradient-to-br from-[#EAF2FA] via-[#F2F6FC] to-[#E5EFF9] border border-[#C8D9EC] border-t-[4px] border-t-[#072146] p-5 sm:p-7 lg:p-9 shadow-[0_10px_30px_-12px_rgba(7,33,70,0.16),0_2px_8px_rgba(7,33,70,0.06)]"
+      >
+        <div className="space-y-6">
+          {/* Header Row: Section Title, Visibility Toggle & Currency Indicator */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <h2 className="text-[13px] sm:text-sm font-extrabold text-[#072146] uppercase tracking-[0.09em]">
+                Total Net Worth / Balance
+              </h2>
+              <span className="hidden sm:block w-px h-4 bg-[#C4A25A]/75" aria-hidden="true" />
               <button
+                type="button"
                 onClick={() => setHideBalances(!hideBalances)}
-                className="text-slate-300 hover:text-white transition-colors cursor-pointer p-1.5 rounded-lg bg-slate-800/80 border border-slate-700"
+                className="inline-flex items-center justify-center p-1.5 rounded-lg bg-white/90 hover:bg-white text-[#072146] border border-[#BFD3E8] shadow-[0_1px_2px_rgba(7,33,70,0.06)] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0B57A4] focus-visible:ring-offset-1"
                 title={hideBalances ? 'Show Balances' : 'Hide Balances'}
+                aria-label={hideBalances ? 'Show Balances' : 'Hide Balances'}
               >
                 {hideBalances ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
             </div>
-            <div className="flex items-center gap-2">
+
+            <div className="flex flex-wrap items-center gap-2">
               {isShowingCached && hasDisplayableBalance && (
-                <span className="text-[11px] font-mono font-black px-3 py-1 rounded-full bg-amber-950/90 text-amber-300 border border-amber-400/70">
-                  Cached — reconnecting
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold px-3 py-1.5 rounded-lg bg-[#FCF5E5] text-[#6B4E16] border border-[#DCC48C] shadow-2xs">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#B38732]" aria-hidden="true" />
+                  <span>Cached — reconnecting</span>
                 </span>
               )}
-              <span className="text-xs sm:text-sm font-mono font-black px-4 py-1.5 rounded-full bg-emerald-950 text-emerald-300 border-2 border-emerald-500 shadow-inner">
-                USD Currency
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold px-3.5 py-1.5 rounded-lg bg-gradient-to-b from-white to-[#EDF3FA] text-[#072146] border border-[#BBD0E6] shadow-[0_1px_3px_rgba(7,33,70,0.08)]">
+                <Landmark className="w-3.5 h-3.5 text-[#0B57A4]" aria-hidden="true" />
+                <span>USD Currency</span>
               </span>
             </div>
           </div>
 
-          {/* Primary Large Balance Display */}
-          <div className="text-4xl sm:text-6xl lg:text-7xl font-black font-mono tracking-tight text-white select-none drop-shadow-md notranslate" translate="no">
+          {/* Primary Total Balance Value / Sync State */}
+          <div
+            className="text-4xl sm:text-5xl lg:text-[60px] font-extrabold tracking-[-0.025em] text-[#072146] leading-tight tabular-nums select-none notranslate"
+            translate="no"
+          >
             {hideBalances ? (
-              '••••••••••••'
+              <span className="tracking-[0.24em] text-[#072146] text-2xl sm:text-4xl lg:text-[44px]">
+                ••••••••••••
+              </span>
             ) : hasDisplayableBalance ? (
               `$${balanceMetrics.totalBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
             ) : balanceSyncError ? (
-              <div className="flex items-center gap-3 py-1">
-                <ShieldAlert className="w-8 h-8 sm:w-9 sm:h-9 text-amber-400 shrink-0" />
-                <span className="text-xl sm:text-3xl font-bold font-sans text-amber-200">
+              <div className="flex items-center gap-3.5 py-1">
+                <span className="inline-flex items-center justify-center w-11 h-11 rounded-lg bg-[#072146] border border-[#C8A455]/75 text-[#ECCE7D] shadow-xs shrink-0">
+                  <ShieldAlert className="w-5 h-5" />
+                </span>
+                <span className="text-xl sm:text-2xl lg:text-[28px] font-extrabold tracking-tight text-[#072146]">
                   Ledger sync attention needed
                 </span>
               </div>
             ) : (
               <div className="flex items-center gap-3 py-1">
-                <div className="w-8 h-8 sm:w-10 sm:h-10 border-3 border-emerald-400 border-t-transparent animate-spin rounded-full" />
-                <span className="text-xl sm:text-3xl font-bold font-sans text-slate-300">
+                <div className="w-7 h-7 sm:w-8 sm:h-8 border-[3px] border-[#0B57A4] border-t-transparent animate-spin rounded-full shrink-0" />
+                <span className="text-lg sm:text-2xl font-bold tracking-tight text-[#0D3568]">
                   Synchronizing ledger...
                 </span>
               </div>
             )}
           </div>
 
+          {/* Ledger Sync Attention Banner & Retry Sync Control */}
           {(!hasDisplayableBalance || isShowingCached) && (
-            <div className="mt-3 p-3 rounded-xl bg-amber-400/10 border border-amber-400/30 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-300">
-              <span className="font-semibold">
-                {formatSafeBalanceSyncBannerMessage({
-                  hasDisplayableBalance,
-                  isShowingCached,
-                  balanceSyncError,
-                })}
-              </span>
+            <div className="rounded-xl bg-gradient-to-r from-[#FDF6E7] via-[#FAF0DA] to-[#F7E8C9] border border-[#DFC58C] border-l-[4px] border-l-[#B38732] px-4 py-3.5 sm:px-5 sm:py-4 shadow-[0_2px_8px_rgba(117,84,22,0.09)] flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+              <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+                <span className="inline-flex items-center justify-center w-10 h-10 rounded-lg bg-[#072146] border border-[#C8A455]/80 text-[#ECCE7D] shadow-xs shrink-0 mt-0.5 sm:mt-0">
+                  <ShieldAlert className="w-5 h-5" />
+                </span>
+                <div className="min-w-0">
+                  <span className="block text-xs sm:text-[13px] font-extrabold text-[#072146] tracking-tight">
+                    Ledger sync attention needed
+                  </span>
+                  <span className="block text-xs sm:text-[13px] font-semibold text-[#1E3552] leading-relaxed mt-0.5">
+                    {formatSafeBalanceSyncBannerMessage({
+                      hasDisplayableBalance,
+                      isShowingCached,
+                      balanceSyncError,
+                    })}
+                  </span>
+                </div>
+              </div>
               <button
+                type="button"
                 onClick={() => refreshBalance({ userInitiated: true })}
-                className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-black hover:bg-amber-300 transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center gap-2 px-4 sm:px-5 py-2.5 rounded-lg bg-gradient-to-b from-[#0D3568] to-[#072146] hover:from-[#124585] hover:to-[#0B2D5B] active:bg-[#061A36] text-white text-xs sm:text-[13px] font-bold border border-[#072146] shadow-[0_2px_6px_rgba(7,33,70,0.22)] transition-colors cursor-pointer shrink-0 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0B57A4] focus-visible:ring-offset-1"
               >
-                Retry Sync
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Retry Sync</span>
               </button>
             </div>
           )}
 
-          {/* Balance Breakdown Grid (3 Spacious Columns) */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 pt-6 border-t-2 border-slate-700/90">
-            <div className="space-y-2 p-5 rounded-2xl bg-slate-900/90 border-2 border-slate-700 shadow-sm">
-              <span className="text-xs sm:text-sm font-black uppercase tracking-wider text-slate-200 block font-mono">
-                Liquid Operating Balance
+          {/* Balance Breakdown Grid (3 Coordinated Premium Tinted Cards) */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-5 pt-6 border-t border-[#C4D6E9]">
+            {/* Card 1: Liquid Operating Balance */}
+            <div className="flex flex-col justify-between gap-4 rounded-xl bg-gradient-to-b from-[#F4F8FD] to-[#E4EEF9] border border-[#BFD3E8] border-t-[3px] border-t-[#072146] p-5 shadow-[0_4px_14px_rgba(7,33,70,0.08)] hover:border-[#9EBAD8] transition-colors">
+              <div className="flex items-center gap-3">
+                <span className="inline-flex items-center justify-center w-10 h-10 rounded-lg bg-gradient-to-b from-[#0D3568] to-[#072146] border border-[#C8A455]/60 text-white shadow-xs shrink-0">
+                  <Wallet className="w-[19px] h-[19px]" strokeWidth={1.9} />
+                </span>
+                <span className="text-xs font-extrabold uppercase tracking-[0.06em] text-[#072146] leading-snug">
+                  Liquid Operating Balance
+                </span>
+              </div>
+              <span
+                className="text-3xl sm:text-[32px] font-extrabold text-[#072146] tabular-nums tracking-[-0.02em] leading-tight block notranslate"
+                translate="no"
+              >
+                {hideBalances ? (
+                  <span className="tracking-[0.18em]">••••••</span>
+                ) : !hasDisplayableBalance ? (
+                  <span className="tracking-[0.18em]">••••</span>
+                ) : (
+                  `$${balanceMetrics.availableBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
+                )}
               </span>
-              <span className="text-2xl sm:text-3xl font-black font-mono text-white block">
-                {hideBalances ? '••••••' : !hasDisplayableBalance ? '••••' : `$${balanceMetrics.availableBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}`}
-              </span>
-              <span className="text-xs sm:text-sm text-slate-300 block font-bold">Checking + Savings Accounts</span>
+              <div className="inline-flex items-center gap-2 rounded-md bg-[#DCE8F5]/80 border border-[#C5D8EC] px-2.5 py-1.5 text-xs font-semibold text-[#16365C]">
+                <Landmark className="w-3.5 h-3.5 text-[#072146] shrink-0" aria-hidden="true" />
+                <span>Checking + Savings Accounts</span>
+              </div>
             </div>
 
-            <div className="space-y-2 p-5 rounded-2xl bg-slate-900/90 border-2 border-emerald-600/60 shadow-sm">
-              <span className="text-xs sm:text-sm font-black uppercase tracking-wider text-emerald-300 block font-mono">
-                Invested Capital (Locked)
+            {/* Card 2: Invested Capital (Locked) */}
+            <div className="flex flex-col justify-between gap-4 rounded-xl bg-gradient-to-b from-[#F2F6FC] to-[#DFE9F6] border border-[#B6CCE6] border-t-[3px] border-t-[#0B57A4] p-5 shadow-[0_4px_14px_rgba(7,33,70,0.08)] hover:border-[#93B3DA] transition-colors">
+              <div className="flex items-center gap-3">
+                <span className="inline-flex items-center justify-center w-10 h-10 rounded-lg bg-gradient-to-b from-[#1366BC] to-[#0A478A] border border-[#C8A455]/50 text-white shadow-xs shrink-0">
+                  <TrendingUp className="w-[19px] h-[19px]" strokeWidth={1.9} />
+                </span>
+                <span className="text-xs font-extrabold uppercase tracking-[0.06em] text-[#072146] leading-snug">
+                  Invested Capital (Locked)
+                </span>
+              </div>
+              <span
+                className="text-3xl sm:text-[32px] font-extrabold text-[#072146] tabular-nums tracking-[-0.02em] leading-tight block notranslate"
+                translate="no"
+              >
+                {hideBalances ? (
+                  <span className="tracking-[0.18em]">••••••</span>
+                ) : !hasDisplayableBalance ? (
+                  <span className="tracking-[0.18em]">••••</span>
+                ) : (
+                  `$${balanceMetrics.investedBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
+                )}
               </span>
-              <span className="text-2xl sm:text-3xl font-black font-mono text-emerald-300 block">
-                {hideBalances ? '••••••' : !hasDisplayableBalance ? '••••' : `$${balanceMetrics.investedBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}`}
-              </span>
-              <span className="text-xs sm:text-sm text-emerald-200 block font-bold">60-360D Term Sovereign Plans</span>
+              <div className="inline-flex items-center gap-2 rounded-md bg-[#D7E4F3]/85 border border-[#BFD2E8] px-2.5 py-1.5 text-xs font-semibold text-[#133863]">
+                <Lock className="w-3.5 h-3.5 text-[#0B57A4] shrink-0" aria-hidden="true" />
+                <span>60-360D Term Sovereign Plans</span>
+              </div>
             </div>
 
-            <div className="space-y-2 p-5 rounded-2xl bg-slate-900/90 border-2 border-amber-600/60 shadow-sm">
-              <span className="text-xs sm:text-sm font-black uppercase tracking-wider text-amber-300 block font-mono">
-                Total Accrued Interest & Profits
+            {/* Card 3: Total Accrued Interest & Profits */}
+            <div className="flex flex-col justify-between gap-4 rounded-xl bg-gradient-to-b from-[#FDFBF5] to-[#F3EBD8] border border-[#DFCFA8] border-t-[3px] border-t-[#B38732] p-5 shadow-[0_4px_14px_rgba(117,84,22,0.08)] hover:border-[#CDB682] transition-colors">
+              <div className="flex items-center gap-3">
+                <span className="inline-flex items-center justify-center w-10 h-10 rounded-lg bg-gradient-to-b from-[#0D3568] to-[#072146] border border-[#C8A455]/80 text-[#F1D58A] shadow-xs shrink-0">
+                  <Percent className="w-[19px] h-[19px]" strokeWidth={2.1} />
+                </span>
+                <span className="text-xs font-extrabold uppercase tracking-[0.06em] text-[#072146] leading-snug">
+                  Total Accrued Interest & Profits
+                </span>
+              </div>
+              <span
+                className="text-3xl sm:text-[32px] font-extrabold text-[#072146] tabular-nums tracking-[-0.02em] leading-tight block notranslate"
+                translate="no"
+              >
+                {hideBalances ? (
+                  <span className="tracking-[0.18em]">••••••</span>
+                ) : !hasDisplayableBalance ? (
+                  <span className="tracking-[0.18em]">••••</span>
+                ) : (
+                  `+$${balanceMetrics.accruedEarnings.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
+                )}
               </span>
-              <span className="text-2xl sm:text-3xl font-black font-mono text-amber-300 block">
-                {hideBalances ? '••••••' : !hasDisplayableBalance ? '••••' : `+$${balanceMetrics.accruedEarnings.toLocaleString('en-US', { minimumFractionDigits: 2 })}`}
-              </span>
-              <span className="text-xs sm:text-sm text-amber-200 block font-bold">Earned from 4.50% Daily Yield & Savings</span>
+              <div className="inline-flex items-center gap-2 rounded-md bg-[#EDE2C8]/80 border border-[#DAC69B] px-2.5 py-1.5 text-xs font-semibold text-[#3A2F18]">
+                <Banknote className="w-3.5 h-3.5 text-[#8C6820] shrink-0" aria-hidden="true" />
+                <span>Earned from 4.50% Daily Yield & Savings</span>
+              </div>
             </div>
           </div>
         </div>
-      </div>
+      </section>
 
       {/* --- MAIN DASHBOARD ACTIONS (LARGE, SMART & PROFESSIONAL BUTTONS) --- */}
       <div className="space-y-4">
@@ -748,6 +835,9 @@ export const DashboardOverview: React.FC = () => {
         onClose={() => setIsRewardModalOpen(false)}
         onOpenDeposit={() => handleProtectedAction(() => openModal('deposit'))}
       />
+
+      {/* Monvera Christmas & New Year Grant Programme Banner */}
+      <GrantProgrammeBanner onOpenGrants={() => setCurrentView('grants')} />
 
       {/* --- ACCOUNT SUMMARY (ACCOUNTS & BALANCES SECTION) --- */}
       <div className="space-y-5">

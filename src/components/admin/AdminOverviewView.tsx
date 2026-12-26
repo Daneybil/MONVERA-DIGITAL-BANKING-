@@ -53,7 +53,11 @@ export const AdminOverviewView: React.FC<AdminOverviewViewProps> = ({
   const pendingTxs = transactions.filter((t) => t.status === 'PENDING');
   const completedTxs = transactions.filter((t) => t.status === 'COMPLETED');
   
-  const deposits = transactions.filter((t) => t.type === 'DEPOSIT' || t.category === 'Deposits');
+  const deposits = transactions.filter(
+    (t) =>
+      t.metadata?.isGrantDisbursement !== true &&
+      (t.type === 'DEPOSIT' || t.category === 'Deposits')
+  );
   const totalDepositVolume = deposits.reduce((acc, t) => acc + (t.status === 'COMPLETED' ? t.amount : 0), 0);
 
   const withdrawals = transactions.filter((t) => t.type === 'WITHDRAWAL' || t.category === 'Withdrawals');

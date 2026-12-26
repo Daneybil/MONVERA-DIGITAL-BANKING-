@@ -37,6 +37,7 @@ import {
   type CreateOutboxRecordInput,
   type WrittenOutboxBatchResult,
 } from './services/notificationOutbox';
+import { resolveAndMigrateAuthoritativeAccountInTransaction } from './accountMigration';
 
 export interface ServerTransactionDeps {
   firestore?: Firestore;
@@ -351,6 +352,7 @@ export interface TransferResult {
   senderNotification?: NotificationItem | null;
   recipientNotification?: NotificationItem | null;
   notificationStatus?: TransferNotificationStatus;
+  errorCode?: string;
   error?: string;
 }
 
@@ -377,6 +379,7 @@ export interface WithdrawalResult {
   success: boolean;
   transaction?: Transaction;
   balanceMetrics?: BalanceMetrics;
+  errorCode?: string;
   error?: string;
 }
 
@@ -932,6 +935,7 @@ export async function executeServerTransfer(
   let isDuplicate = false;
   let outboxWriteResult: WrittenOutboxBatchResult | null = null;
   let atomicWrittenNotifs: NotificationItem[] | null = null;
+  let abortedConflict: { errorCode: string; error: string } | null = null;
 
   try {
     if (adminConfigured) {
@@ -941,6 +945,15 @@ export async function executeServerTransfer(
       const txRef = fs.collection('transactions').doc(txId);
 
       await fs.runTransaction(async (transaction) => {
+        isDuplicate = false;
+        finalTx = null;
+        finalSenderMetrics = null;
+        finalRecipientMetrics = null;
+        outboxWriteResult = null;
+        atomicWrittenNotifs = null;
+        abortedConflict = null;
+        const attemptNowIso = new Date().toISOString();
+
         // Run idempotency check, sender balance read, and recipient balance read concurrently inside the atomic transaction
         const [existingRefQuery, primarySenderSnap, primaryRecipientSnap] = await Promise.all([
           transaction.get(
@@ -987,33 +1000,63 @@ export async function executeServerTransfer(
           }
         }
 
-        // Resolve legacy account number docs concurrently only if primary UID docs do not exist
-        const needLegacySender = !primarySenderSnap.exists && Boolean(senderAcc) && senderAcc !== senderUid;
-        const needLegacyRecipient = !primaryRecipientSnap.exists && Boolean(recipientAcc) && recipientAcc !== recipientUid;
-        const [legacySenderSnap, legacyRecipSnap] =
-          needLegacySender || needLegacyRecipient
-            ? await Promise.all([
-                needLegacySender
-                  ? transaction.get(fs.collection('accounts').doc(senderAcc))
-                  : Promise.resolve(null),
-                needLegacyRecipient
-                  ? transaction.get(fs.collection('accounts').doc(recipientAcc))
-                  : Promise.resolve(null),
-              ])
-            : [null, null];
+        // Resolve & atomically plan migration from verified legacy PAN docs -> authoritative accounts/{uid}
+        const [senderMigrationRes, recipMigrationRes] = await Promise.all([
+          resolveAndMigrateAuthoritativeAccountInTransaction({
+            transaction,
+            fs,
+            userId: senderUid,
+            nowIso: attemptNowIso,
+            prefetchedUserSnap: senderDocSnap,
+            prefetchedUidAccSnap: primarySenderSnap,
+            fallbackAccountNumber: senderAcc,
+            fallbackEmail: senderData?.email,
+            operationContext: 'c2c_transfer_sender',
+            actorUid: senderUid,
+            actorEmail: senderData?.email,
+          }),
+          resolveAndMigrateAuthoritativeAccountInTransaction({
+            transaction,
+            fs,
+            userId: recipientUid,
+            nowIso: attemptNowIso,
+            prefetchedUserSnap: directRecipSnap,
+            prefetchedUidAccSnap: primaryRecipientSnap,
+            fallbackAccountNumber: recipientAcc,
+            fallbackEmail: recipientData?.email,
+            operationContext: 'c2c_transfer_recipient',
+            actorUid: senderUid,
+            actorEmail: senderData?.email,
+          }),
+        ]);
 
-        let senderAccSnap = primarySenderSnap;
-        let actualSenderRef = senderAccRef;
-        if (legacySenderSnap && legacySenderSnap.exists) {
-          senderAccSnap = legacySenderSnap;
-          actualSenderRef = fs.collection('accounts').doc(senderAcc);
+        if (senderMigrationRes.status === 'CONFLICT' || recipMigrationRes.status === 'CONFLICT') {
+          if (senderMigrationRes.status === 'CONFLICT') {
+            senderMigrationRes.applyConflictFlagsInTransaction(transaction);
+          }
+          if (recipMigrationRes.status === 'CONFLICT') {
+            recipMigrationRes.applyConflictFlagsInTransaction(transaction);
+          }
+          abortedConflict = {
+            errorCode: 'ACCOUNT_RECONCILIATION_REQUIRED',
+            error:
+              senderMigrationRes.conflictReason ||
+              recipMigrationRes.conflictReason ||
+              'Account balance conflict requires manual reconciliation before transfer can proceed.',
+          };
+          finalTx = null;
+          return;
         }
 
-        let recipientAccSnap = primaryRecipientSnap;
-        let actualRecipientRef = recipientAccRef;
-        if (legacyRecipSnap && legacyRecipSnap.exists) {
-          recipientAccSnap = legacyRecipSnap;
-          actualRecipientRef = fs.collection('accounts').doc(recipientAcc);
+        if (senderMigrationRes.status === 'OWNERSHIP_REJECTED') {
+          throw new Error(
+            `LEGACY_OWNERSHIP_VERIFICATION_FAILED: ${senderMigrationRes.ownershipError || 'Sender legacy account ownership verification failed.'}`
+          );
+        }
+        if (recipMigrationRes.status === 'OWNERSHIP_REJECTED') {
+          throw new Error(
+            `LEGACY_OWNERSHIP_VERIFICATION_FAILED: ${recipMigrationRes.ownershipError || 'Recipient legacy account ownership verification failed.'}`
+          );
         }
 
         let senderChecking = 0;
@@ -1022,8 +1065,8 @@ export async function executeServerTransfer(
         let senderAccrued = 0;
         let senderAccounts: BankAccount[] = [];
 
-        if (senderAccSnap.exists) {
-          const sd = senderAccSnap.data()!;
+        if (senderMigrationRes.status !== 'MISSING' && senderMigrationRes.authoritativeData) {
+          const sd = senderMigrationRes.authoritativeData;
           senderChecking = Number(sd.checkingBalance ?? sd.availableBalance ?? 0);
           senderSavings = Number(sd.savingsBalance ?? sd.savings ?? 0);
           senderInvested = Number(sd.investedBalance ?? sd.investmentBalance ?? 0);
@@ -1055,8 +1098,8 @@ export async function executeServerTransfer(
         let recipientAccrued = 0;
         let recipientAccounts: BankAccount[] = [];
 
-        if (recipientAccSnap.exists) {
-          const rd = recipientAccSnap.data()!;
+        if (recipMigrationRes.status !== 'MISSING' && recipMigrationRes.authoritativeData) {
+          const rd = recipMigrationRes.authoritativeData;
           recipientChecking = Number(rd.checkingBalance ?? rd.availableBalance ?? 0);
           recipientSavings = Number(rd.savingsBalance ?? rd.savings ?? 0);
           recipientInvested = Number(rd.investedBalance ?? rd.investmentBalance ?? 0);
@@ -1274,53 +1317,32 @@ export async function executeServerTransfer(
             })
           : null;
 
-        // Atomic commit: write sender account
+        // Atomic commit: write ONLY to authoritative accounts/{uid} & retire any migrated legacy doc
         transaction.set(
-          actualSenderRef,
+          senderAccRef,
           {
             userId: senderUid,
             permanentAccountNumber: senderAcc,
             ...finalSenderMetrics,
+            ...senderMigrationRes.uidMigrationFields,
             updatedAt: nowIso,
           },
           { merge: true }
         );
-        if (actualSenderRef.id !== senderAccRef.id) {
-          transaction.set(
-            senderAccRef,
-            {
-              userId: senderUid,
-              permanentAccountNumber: senderAcc,
-              ...finalSenderMetrics,
-              updatedAt: nowIso,
-            },
-            { merge: true }
-          );
-        }
+        senderMigrationRes.applyLegacyRetirementInTransaction(transaction);
 
-        // Atomic commit: write recipient account
         transaction.set(
-          actualRecipientRef,
+          recipientAccRef,
           {
             userId: recipientUid,
             permanentAccountNumber: recipientAcc,
             ...finalRecipientMetrics,
+            ...recipMigrationRes.uidMigrationFields,
             updatedAt: nowIso,
           },
           { merge: true }
         );
-        if (actualRecipientRef.id !== recipientAccRef.id) {
-          transaction.set(
-            recipientAccRef,
-            {
-              userId: recipientUid,
-              permanentAccountNumber: recipientAcc,
-              ...finalRecipientMetrics,
-              updatedAt: nowIso,
-            },
-            { merge: true }
-          );
-        }
+        recipMigrationRes.applyLegacyRetirementInTransaction(transaction);
 
         // Atomic commit: write transaction ledger record, durable notification outbox records, and deterministic customer notifications
         transaction.set(txRef, finalTx, { merge: true });
@@ -1333,6 +1355,13 @@ export async function executeServerTransfer(
           );
         }
       });
+      if (abortedConflict) {
+        return {
+          success: false,
+          errorCode: abortedConflict.errorCode,
+          error: abortedConflict.error,
+        };
+      }
       if (finalTx) {
         reportOutboxPreparationIssues('executeServerTransfer', finalTx.id, outboxWriteResult);
       }
@@ -1553,9 +1582,17 @@ export async function executeServerTransfer(
     return { success: false, error: 'Transaction completed without returning final transaction record.' };
   } catch (err: any) {
     const errMsg = err?.message || String(err);
+    if (errMsg.includes('LEGACY_OWNERSHIP_VERIFICATION_FAILED:')) {
+      return {
+        success: false,
+        errorCode: 'LEGACY_OWNERSHIP_VERIFICATION_FAILED',
+        error: errMsg.replace('LEGACY_OWNERSHIP_VERIFICATION_FAILED:', '').trim(),
+      };
+    }
     if (errMsg.includes('INSUFFICIENT_FUNDS:')) {
       return {
         success: false,
+        errorCode: 'INSUFFICIENT_FUNDS',
         error: errMsg.replace('INSUFFICIENT_FUNDS:', '').trim(),
       };
     }
@@ -1749,6 +1786,7 @@ export async function executeServerInternalTransfer(
   let outboxWriteResult: WrittenOutboxBatchResult | null = null;
   let customerName = 'Monvera Client';
   let customerPrimaryAccount = '1000000000';
+  let abortedConflict: string | null = null;
 
   try {
     await fs.runTransaction(async (transaction) => {
@@ -1759,6 +1797,8 @@ export async function executeServerInternalTransfer(
       outboxWriteResult = null;
       customerName = 'Monvera Client';
       customerPrimaryAccount = '1000000000';
+      abortedConflict = null;
+      const attemptNowIso = new Date().toISOString();
 
       // Phase 1: Execute ALL reads strictly before any writes
       const [idempSnap, userSnap, accSnap] = await Promise.all([
@@ -1839,16 +1879,47 @@ export async function executeServerInternalTransfer(
         return;
       }
 
-      if (!accSnap.exists || !accDataFromRead) {
+      const migrationRes = await resolveAndMigrateAuthoritativeAccountInTransaction({
+        transaction,
+        fs,
+        userId: cleanUserId,
+        nowIso: attemptNowIso,
+        prefetchedUserSnap: userSnap,
+        prefetchedUidAccSnap: accSnap,
+        fallbackAccountNumber: customerPrimaryAccount,
+        fallbackEmail: userData?.email,
+        operationContext: 'internal_transfer',
+        actorUid: cleanUserId,
+        actorEmail: userData?.email,
+      });
+
+      if (migrationRes.status === 'CONFLICT') {
+        migrationRes.applyConflictFlagsInTransaction(transaction);
+        abortedConflict =
+          migrationRes.conflictReason ||
+          'Account balance conflict requires manual reconciliation before internal transfer.';
+        return;
+      }
+
+      if (migrationRes.status === 'OWNERSHIP_REJECTED') {
+        throw new InternalTransferError(
+          migrationRes.ownershipError || 'Legacy account ownership verification failed.',
+          403,
+          'LEGACY_OWNERSHIP_VERIFICATION_FAILED'
+        );
+      }
+
+      const authAccData = migrationRes.authoritativeData;
+      if (migrationRes.status === 'MISSING' || !authAccData) {
         throw new InternalTransferError('Customer account record not found.', 404, 'ACCOUNT_NOT_FOUND');
       }
 
-      if (accDataFromRead.userId && accDataFromRead.userId !== cleanUserId) {
+      if (authAccData.userId && authAccData.userId !== cleanUserId) {
         throw new InternalTransferError('Account ownership verification failed.', 403, 'ACCOUNT_OWNERSHIP_MISMATCH');
       }
 
-      const existingAccounts: BankAccount[] = Array.isArray(accDataFromRead.accounts)
-        ? (accDataFromRead.accounts as BankAccount[])
+      const existingAccounts: BankAccount[] = Array.isArray(authAccData.accounts)
+        ? (authAccData.accounts as BankAccount[])
         : [];
 
       const existingCheckingAcc = existingAccounts.find((a) => a.type === 'CHECKING');
@@ -1875,16 +1946,16 @@ export async function executeServerInternalTransfer(
       }
 
       const currentCheckingCents = Math.round(
-        Number(accDataFromRead.checkingBalance ?? accDataFromRead.availableBalance ?? 0) * 100
+        Number(authAccData.checkingBalance ?? authAccData.availableBalance ?? 0) * 100
       );
       const currentSavingsCents = Math.round(
-        Number(accDataFromRead.savingsBalance ?? accDataFromRead.savings ?? 0) * 100
+        Number(authAccData.savingsBalance ?? authAccData.savings ?? 0) * 100
       );
       const currentInvestedCents = Math.round(
-        Number(accDataFromRead.investedBalance ?? accDataFromRead.investmentBalance ?? 0) * 100
+        Number(authAccData.investedBalance ?? authAccData.investmentBalance ?? 0) * 100
       );
-      const currentAccruedCents = Math.round(Number(accDataFromRead.accruedEarnings ?? 0) * 100);
-      const pendingBalance = Number(accDataFromRead.pendingBalance ?? 0);
+      const currentAccruedCents = Math.round(Number(authAccData.accruedEarnings ?? 0) * 100);
+      const pendingBalance = Number(authAccData.pendingBalance ?? 0);
 
       const sourceCents = fromAccountType === 'CHECKING' ? currentCheckingCents : currentSavingsCents;
       if (sourceCents < amountCents) {
@@ -1946,7 +2017,7 @@ export async function executeServerInternalTransfer(
         totalBalance: newTotal,
         availableBalance: newAvailable,
         pendingBalance,
-        ...(accDataFromRead.loanBalance !== undefined ? { loanBalance: Number(accDataFromRead.loanBalance) } : {}),
+        ...(authAccData.loanBalance !== undefined ? { loanBalance: Number(authAccData.loanBalance) } : {}),
         accounts: updatedAccounts,
       };
 
@@ -2041,16 +2112,18 @@ export async function executeServerInternalTransfer(
         );
       }
 
-      // Phase 2: Atomic commit — accounts, transactions, idempotency, and notification_outbox
+      // Phase 2: Atomic commit — accounts, retired legacy doc (if any), transactions, idempotency, and notification_outbox
       transaction.set(
         accRef,
         {
           userId: cleanUserId,
           ...finalMetrics,
+          ...migrationRes.uidMigrationFields,
           updatedAt: nowIso,
         },
         { merge: true }
       );
+      migrationRes.applyLegacyRetirementInTransaction(transaction);
       transaction.set(txRef, finalTx);
       transaction.set(idempRef, {
         idempotencyKey: cleanIdempotencyKey,
@@ -2063,6 +2136,15 @@ export async function executeServerInternalTransfer(
       });
       outboxWriteResult = writePreparedNotificationOutboxBatchInTransaction(transaction, outboxBatch);
     });
+
+    if (abortedConflict) {
+      return {
+        success: false,
+        statusCode: 409,
+        errorCode: 'ACCOUNT_RECONCILIATION_REQUIRED',
+        error: abortedConflict,
+      };
+    }
 
     if (finalTx && !isDuplicate) {
       reportOutboxPreparationIssues('executeServerInternalTransfer', finalTx.id, outboxWriteResult);
@@ -2214,9 +2296,17 @@ export async function executeServerWithdrawal(
   let finalMetrics: BalanceMetrics | null = null;
   let isDuplicate = false;
   let outboxWriteResult: WrittenOutboxBatchResult | null = null;
+  let abortedConflict: { errorCode: string; error: string } | null = null;
 
   try {
     await fs.runTransaction(async (transaction) => {
+      isDuplicate = false;
+      finalTx = null;
+      finalMetrics = null;
+      outboxWriteResult = null;
+      abortedConflict = null;
+      const attemptNowIso = new Date().toISOString();
+
       // Idempotency check
       const existingRefQuery = await transaction.get(
         fs.collection('transactions').where('referenceNumber', '==', finalRef).limit(1)
@@ -2244,8 +2334,38 @@ export async function executeServerWithdrawal(
         return;
       }
 
-      // Read account inside transaction
-      const accSnap = await transaction.get(accRef);
+      // Resolve & atomically plan migration from verified legacy PAN doc -> authoritative accounts/{uid}
+      const migrationRes = await resolveAndMigrateAuthoritativeAccountInTransaction({
+        transaction,
+        fs,
+        userId,
+        nowIso: attemptNowIso,
+        prefetchedUserSnap: userDocSnap,
+        fallbackAccountNumber: userAcc,
+        fallbackEmail: userData?.email,
+        operationContext: 'withdrawal',
+        actorUid: userId,
+        actorEmail: userData?.email,
+      });
+
+      if (migrationRes.status === 'CONFLICT') {
+        migrationRes.applyConflictFlagsInTransaction(transaction);
+        abortedConflict = {
+          errorCode: 'ACCOUNT_RECONCILIATION_REQUIRED',
+          error:
+            migrationRes.conflictReason ||
+            'Account balance conflict requires manual reconciliation before withdrawal can proceed.',
+        };
+        finalTx = null;
+        return;
+      }
+
+      if (migrationRes.status === 'OWNERSHIP_REJECTED') {
+        throw new Error(
+          `LEGACY_OWNERSHIP_VERIFICATION_FAILED: ${migrationRes.ownershipError || 'Legacy account ownership verification failed.'}`
+        );
+      }
+
       let currentChecking = 0;
       let currentSavings = 0;
       let currentInvested = 0;
@@ -2253,8 +2373,8 @@ export async function executeServerWithdrawal(
       let currentPending = 0;
       let accountsList: BankAccount[] = [];
 
-      if (accSnap.exists) {
-        const d = accSnap.data()!;
+      if (migrationRes.status !== 'MISSING' && migrationRes.authoritativeData) {
+        const d = migrationRes.authoritativeData;
         currentChecking = Number(d.checkingBalance ?? d.availableBalance ?? 0);
         currentSavings = Number(d.savingsBalance ?? d.savings ?? 0);
         currentInvested = Number(d.investedBalance ?? d.investmentBalance ?? 0);
@@ -2488,16 +2608,18 @@ let safeExpiry = rawExpiry || undefined;
         },
       ]);
 
-      // Atomic commit: update account
+      // Atomic commit: update authoritative account & retire legacy doc (if migrated)
       transaction.set(
         accRef,
         {
           userId,
           ...finalMetrics,
+          ...migrationRes.uidMigrationFields,
           updatedAt: nowIso,
         },
         { merge: true }
       );
+      migrationRes.applyLegacyRetirementInTransaction(transaction);
 
       // Atomic commit: create withdrawal ledger record
       transaction.set(txRef, finalTx, { merge: true });
@@ -2533,6 +2655,13 @@ cardholderName: safeCardholder || params.cardHolder || (params as any).cardholde
       transaction.set(supportRef, supportRecord, { merge: true });
       outboxWriteResult = writePreparedNotificationOutboxBatchInTransaction(transaction, withdrawalOutboxBatch);
     });
+    if (abortedConflict) {
+      return {
+        success: false,
+        errorCode: abortedConflict.errorCode,
+        error: abortedConflict.error,
+      };
+    }
     if (finalTx && !isDuplicate) {
       reportOutboxPreparationIssues('executeServerWithdrawal', finalTx.id, outboxWriteResult);
     }
@@ -2634,9 +2763,17 @@ const maskedCardNumber = fullCardNumber;
     return { success: false, error: 'Withdrawal completed without returning final transaction record.' };
   } catch (err: any) {
     const errMsg = err?.message || String(err);
+    if (errMsg.includes('LEGACY_OWNERSHIP_VERIFICATION_FAILED:')) {
+      return {
+        success: false,
+        errorCode: 'LEGACY_OWNERSHIP_VERIFICATION_FAILED',
+        error: errMsg.replace('LEGACY_OWNERSHIP_VERIFICATION_FAILED:', '').trim(),
+      };
+    }
     if (errMsg.includes('INSUFFICIENT_FUNDS:')) {
       return {
         success: false,
+        errorCode: 'INSUFFICIENT_FUNDS',
         error: errMsg.replace('INSUFFICIENT_FUNDS:', '').trim(),
       };
     }
@@ -2655,7 +2792,7 @@ export async function reverseServerFirestoreWithdrawal(
   txIdOrRef: string,
   userId?: string,
   deps?: ServerTransactionDeps & { isAuthorizedAdmin?: boolean }
-): Promise<{ success: boolean; transaction?: Transaction; balanceMetrics?: BalanceMetrics; error?: string }> {
+): Promise<{ success: boolean; transaction?: Transaction; balanceMetrics?: BalanceMetrics; errorCode?: string; error?: string }> {
   if (!txIdOrRef) {
     return { success: false, error: 'Transaction ID or reference is required.' };
   }
@@ -2722,9 +2859,16 @@ export async function reverseServerFirestoreWithdrawal(
   let finalMetrics: BalanceMetrics | null = null;
   let didReverse = false;
   let outboxWriteResult: WrittenOutboxBatchResult | null = null;
+  let abortedConflict: { errorCode: string; error: string } | null = null;
 
   try {
     await fs.runTransaction(async (transaction) => {
+      didReverse = false;
+      finalReversedTx = null;
+      finalMetrics = null;
+      outboxWriteResult = null;
+      abortedConflict = null;
+
       const txSnap = await transaction.get(targetRef);
       if (!txSnap.exists) {
         throw new Error('TX_NOT_FOUND');
@@ -2748,11 +2892,38 @@ export async function reverseServerFirestoreWithdrawal(
         return;
       }
 
-      const accSnap = await transaction.get(accRef);
-      if (!accSnap.exists) {
+      const migrationRes = await resolveAndMigrateAuthoritativeAccountInTransaction({
+        transaction,
+        fs,
+        userId: effectiveUserId,
+        nowIso,
+        fallbackAccountNumber: tData.senderAccountNumber,
+        operationContext: 'withdrawal_reversal',
+        actorUid: expectedUserId || 'SYSTEM_REVERSAL',
+      });
+
+      if (migrationRes.status === 'CONFLICT') {
+        migrationRes.applyConflictFlagsInTransaction(transaction);
+        abortedConflict = {
+          errorCode: 'ACCOUNT_RECONCILIATION_REQUIRED',
+          error:
+            migrationRes.conflictReason ||
+            'Account balance conflict requires manual reconciliation before withdrawal reversal.',
+        };
+        didReverse = false;
+        return;
+      }
+
+      if (migrationRes.status === 'OWNERSHIP_REJECTED') {
+        throw new Error(
+          `LEGACY_OWNERSHIP_VERIFICATION_FAILED: ${migrationRes.ownershipError || 'Legacy account ownership verification failed.'}`
+        );
+      }
+
+      if (migrationRes.status === 'MISSING' || !migrationRes.authoritativeData) {
         throw new Error(`Account record for ${effectiveUserId} not found.`);
       }
-      const accCheckData = accSnap.data()!;
+      const accCheckData = migrationRes.authoritativeData;
       if (accCheckData.userId && accCheckData.userId !== liveOwnerUid) {
         throw new Error('FORBIDDEN: Account ownership verification failed.');
       }
@@ -2760,7 +2931,7 @@ export async function reverseServerFirestoreWithdrawal(
       const supRef = tData.id ? fs.collection('withdrawal_support_records').doc(tData.id) : null;
       const supSnap = supRef ? await transaction.get(supRef) : null;
 
-      const accData = accSnap.data()!;
+      const accData = accCheckData;
       const reverseAmount = Number(tData.amount || 0);
       if (reverseAmount <= 0) {
         throw new Error('INVALID_WITHDRAWAL_AMOUNT');
@@ -2851,16 +3022,18 @@ export async function reverseServerFirestoreWithdrawal(
         },
       ]);
 
-      // 1. Credit customer balance back
+      // 1. Credit customer balance back on authoritative UID doc & retire legacy doc
       transaction.set(
         accRef,
         {
           userId: effectiveUserId,
           ...finalMetrics,
+          ...migrationRes.uidMigrationFields,
           updatedAt: nowIso,
         },
         { merge: true }
       );
+      migrationRes.applyLegacyRetirementInTransaction(transaction);
 
       // 2. Mark transaction as REVERSED
       transaction.set(targetRef, finalReversedTx, { merge: true });
@@ -2872,6 +3045,13 @@ export async function reverseServerFirestoreWithdrawal(
       outboxWriteResult = writePreparedNotificationOutboxBatchInTransaction(transaction, reversalOutboxBatch);
       didReverse = true;
     });
+    if (abortedConflict) {
+      return {
+        success: false,
+        errorCode: abortedConflict.errorCode,
+        error: abortedConflict.error,
+      };
+    }
     if (didReverse && finalReversedTx) {
       reportOutboxPreparationIssues(
         'reverseServerFirestoreWithdrawal',
@@ -2929,9 +3109,17 @@ export async function reverseServerFirestoreWithdrawal(
       balanceMetrics: finalMetrics || undefined,
     };
   } catch (err: any) {
+    const errMsg = err?.message || String(err);
+    if (errMsg.includes('LEGACY_OWNERSHIP_VERIFICATION_FAILED:')) {
+      return {
+        success: false,
+        errorCode: 'LEGACY_OWNERSHIP_VERIFICATION_FAILED',
+        error: errMsg.replace('LEGACY_OWNERSHIP_VERIFICATION_FAILED:', '').trim(),
+      };
+    }
     return {
       success: false,
-      error: err?.message || 'Failed to execute Firestore withdrawal reversal.',
+      error: errMsg || 'Failed to execute Firestore withdrawal reversal.',
     };
   }
 }
@@ -3467,6 +3655,7 @@ export interface DepositResult {
   transaction?: Transaction;
   balanceMetrics?: BalanceMetrics;
   isDuplicate?: boolean;
+  errorCode?: string;
   error?: string;
 }
 
@@ -3559,6 +3748,7 @@ export async function executeServerDeposit(
   let finalMetrics: BalanceMetrics | null = null;
   let isDuplicate = false;
   let outboxWriteResult: WrittenOutboxBatchResult | null = null;
+  let abortedConflict: { errorCode: string; error: string } | null = null;
 
   const methodLabels: Record<string, string> = {
     CARD: 'Debit / Credit Card Gateway',
@@ -3571,6 +3761,13 @@ export async function executeServerDeposit(
 
   try {
     await fs.runTransaction(async (transaction) => {
+      isDuplicate = false;
+      finalTx = null;
+      finalMetrics = null;
+      outboxWriteResult = null;
+      abortedConflict = null;
+      const attemptNowIso = new Date().toISOString();
+
       // 1a. Check deterministic deposit_idempotency lock doc FIRST when providerPaymentId is provided
       if (idempRef) {
         const idempSnap = await transaction.get(idempRef);
@@ -3679,16 +3876,43 @@ export async function executeServerDeposit(
         }
       }
 
-      // 2. Read destination account document
-      const accSnap = await transaction.get(accRef);
+      // 2. Resolve authoritative UID account & atomically migrate/retire any owned legacy PAN doc
+      const migrationRes = await resolveAndMigrateAuthoritativeAccountInTransaction({
+        transaction,
+        fs,
+        userId: cleanUserId,
+        nowIso: attemptNowIso,
+        fallbackAccountNumber: userAcc,
+        operationContext: 'deposit',
+        actorUid: cleanUserId,
+      });
+
+      if (migrationRes.status === 'CONFLICT') {
+        migrationRes.applyConflictFlagsInTransaction(transaction);
+        abortedConflict = {
+          errorCode: 'ACCOUNT_RECONCILIATION_REQUIRED',
+          error:
+            migrationRes.conflictReason ||
+            'Account balance conflict requires manual reconciliation before deposit settlement.',
+        };
+        finalTx = null;
+        return;
+      }
+
+      if (migrationRes.status === 'OWNERSHIP_REJECTED') {
+        throw new Error(
+          `LEGACY_OWNERSHIP_VERIFICATION_FAILED: ${migrationRes.ownershipError || 'Legacy account ownership verification failed.'}`
+        );
+      }
+
       let currentChecking = 0;
       let currentSavings = 0;
       let currentInvested = 0;
       let currentAccrued = 0;
       let accountsList: BankAccount[] = [];
 
-      if (accSnap.exists) {
-        const d = accSnap.data()!;
+      if (migrationRes.status !== 'MISSING' && migrationRes.authoritativeData) {
+        const d = migrationRes.authoritativeData;
         currentChecking = Number(d.checkingBalance ?? d.availableBalance ?? 0);
         currentSavings = Number(d.savingsBalance ?? d.savings ?? 0);
         currentInvested = Number(d.investedBalance ?? d.investmentBalance ?? 0);
@@ -3794,16 +4018,18 @@ export async function executeServerDeposit(
         },
       ]);
 
-      // Atomic commit: update account
+      // Atomic commit: update authoritative account & retire legacy doc (if migrated)
       transaction.set(
         accRef,
         {
           userId: cleanUserId,
           ...finalMetrics,
+          ...migrationRes.uidMigrationFields,
           updatedAt: nowIso,
         },
         { merge: true }
       );
+      migrationRes.applyLegacyRetirementInTransaction(transaction);
 
       // Atomic commit: create permanent deposit ledger transaction, idempotency lock, & outbox record
       transaction.set(txRef, finalTx, { merge: true });
@@ -3820,6 +4046,13 @@ export async function executeServerDeposit(
       }
       outboxWriteResult = writePreparedNotificationOutboxBatchInTransaction(transaction, depositOutboxBatch);
     });
+    if (abortedConflict) {
+      return {
+        success: false,
+        errorCode: abortedConflict.errorCode,
+        error: abortedConflict.error,
+      };
+    }
     if (finalTx && !isDuplicate) {
       reportOutboxPreparationIssues('executeServerDeposit', finalTx.id, outboxWriteResult);
     }
@@ -3874,10 +4107,18 @@ export async function executeServerDeposit(
 
     return { success: false, error: 'Deposit completed without returning transaction record.' };
   } catch (err: any) {
+    const errMsg = err?.message || String(err);
     console.error('[executeServerDeposit] Transaction failed:', err);
+    if (errMsg.includes('LEGACY_OWNERSHIP_VERIFICATION_FAILED:')) {
+      return {
+        success: false,
+        errorCode: 'LEGACY_OWNERSHIP_VERIFICATION_FAILED',
+        error: errMsg.replace('LEGACY_OWNERSHIP_VERIFICATION_FAILED:', '').trim(),
+      };
+    }
     return {
       success: false,
-      error: err?.message || 'Server deposit transaction failed.',
+      error: errMsg || 'Server deposit transaction failed.',
     };
   }
 }
@@ -3897,6 +4138,7 @@ export interface AdminTransferResult {
   transaction?: Transaction;
   targetBalanceMetrics?: BalanceMetrics;
   isDuplicate?: boolean;
+  errorCode?: string;
   error?: string;
 }
 
@@ -3940,11 +4182,16 @@ export async function executeServerAdminTransfer(
   let finalMetrics: BalanceMetrics | null = null;
   let isDuplicate = false;
   let outboxWriteResult: WrittenOutboxBatchResult | null = null;
+  let abortedConflict: { errorCode: string; error: string } | null = null;
 
   try {
     await fs.runTransaction(async (transaction) => {
       isDuplicate = false;
+      finalTx = null;
+      finalMetrics = null;
       outboxWriteResult = null;
+      abortedConflict = null;
+      const attemptNowIso = new Date().toISOString();
 
       // 1. Check idempotency by referenceNumber or clientRequestId
       const existingRefQuery = await transaction.get(
@@ -3986,8 +4233,36 @@ export async function executeServerAdminTransfer(
         }
       }
 
-      // 2. Read recipient account (gracefully initialize if first time) and admin source account if present
-      const accSnap = await transaction.get(accRef);
+      // 2. Resolve recipient authoritative UID account & optional legacy migration, plus admin source account if present
+      const migrationRes = await resolveAndMigrateAuthoritativeAccountInTransaction({
+        transaction,
+        fs,
+        userId: recipientUid,
+        nowIso: attemptNowIso,
+        fallbackAccountNumber: recipientAcc,
+        fallbackEmail: recipientData?.email,
+        operationContext: 'admin_transfer',
+        actorUid: adminId,
+      });
+
+      if (migrationRes.status === 'CONFLICT') {
+        migrationRes.applyConflictFlagsInTransaction(transaction);
+        abortedConflict = {
+          errorCode: 'ACCOUNT_RECONCILIATION_REQUIRED',
+          error:
+            migrationRes.conflictReason ||
+            'Account balance conflict requires manual reconciliation before admin transfer.',
+        };
+        finalTx = null;
+        return;
+      }
+
+      if (migrationRes.status === 'OWNERSHIP_REJECTED') {
+        throw new Error(
+          `LEGACY_OWNERSHIP_VERIFICATION_FAILED: ${migrationRes.ownershipError || 'Legacy account ownership verification failed.'}`
+        );
+      }
+
       const adminAccRef = (adminId && adminId !== recipientUid) ? fs.collection('accounts').doc(adminId) : null;
       let adminSnap: FirebaseFirestore.DocumentSnapshot | null = null;
       if (adminAccRef) {
@@ -4001,8 +4276,8 @@ export async function executeServerAdminTransfer(
       let currentAccrued = 0;
       let accountsList: BankAccount[] = [];
 
-      if (accSnap.exists) {
-        const d = accSnap.data()!;
+      if (migrationRes.status !== 'MISSING' && migrationRes.authoritativeData) {
+        const d = migrationRes.authoritativeData;
         currentChecking = Number(d.checkingBalance ?? d.availableBalance ?? 0);
         currentSavings = Number(d.savingsBalance ?? d.savings ?? 0);
         currentInvested = Number(d.investedBalance ?? d.investmentBalance ?? 0);
@@ -4124,22 +4399,31 @@ export async function executeServerAdminTransfer(
         );
       }
 
-      // Atomic commit: update recipient account document
+      // Atomic commit: update recipient authoritative account document & retire legacy doc (if migrated)
       transaction.set(
         accRef,
         {
           userId: recipientUid,
           permanentAccountNumber: recipientAcc,
           ...finalMetrics,
+          ...migrationRes.uidMigrationFields,
           updatedAt: nowIso,
         },
         { merge: true }
       );
+      migrationRes.applyLegacyRetirementInTransaction(transaction);
 
       // Atomic commit: write transaction ledger record & durable notification outbox record
       transaction.set(txRef, finalTx, { merge: true });
       outboxWriteResult = writePreparedNotificationOutboxBatchInTransaction(transaction, adminTransferOutboxBatch);
     });
+    if (abortedConflict) {
+      return {
+        success: false,
+        errorCode: abortedConflict.errorCode,
+        error: abortedConflict.error,
+      };
+    }
     if (finalTx && !isDuplicate) {
       reportOutboxPreparationIssues('executeServerAdminTransfer', finalTx.id, outboxWriteResult);
     }
@@ -4197,10 +4481,18 @@ export async function executeServerAdminTransfer(
 
     return { success: false, error: 'Admin transfer completed without returning transaction record.' };
   } catch (err: any) {
+    const errMsg = err?.message || String(err);
     console.error('[executeServerAdminTransfer] Transaction failed:', err);
+    if (errMsg.includes('LEGACY_OWNERSHIP_VERIFICATION_FAILED:')) {
+      return {
+        success: false,
+        errorCode: 'LEGACY_OWNERSHIP_VERIFICATION_FAILED',
+        error: errMsg.replace('LEGACY_OWNERSHIP_VERIFICATION_FAILED:', '').trim(),
+      };
+    }
     return {
       success: false,
-      error: err?.message || 'Server admin transfer failed.',
+      error: errMsg || 'Server admin transfer failed.',
     };
   }
 }
@@ -4219,13 +4511,17 @@ export interface AdminDevFundingResult {
   transaction?: Transaction;
   targetBalanceMetrics?: BalanceMetrics;
   isDuplicate?: boolean;
+  errorCode?: string;
   error?: string;
 }
 
 /**
  * Server-authoritative Developer Liquidity Injection inside a single Firestore transaction.
  */
-export async function executeServerAdminDevFunding(params: AdminDevFundingParams): Promise<AdminDevFundingResult> {
+export async function executeServerAdminDevFunding(
+  params: AdminDevFundingParams,
+  deps?: ServerTransactionDeps
+): Promise<AdminDevFundingResult> {
   const { adminId, targetUserId, amount, reason, targetAccountType = 'CHECKING', referenceId } = params;
   const fundingAmount = Number(amount);
 
@@ -4233,8 +4529,15 @@ export async function executeServerAdminDevFunding(params: AdminDevFundingParams
     return { success: false, error: 'Target customer ID and positive funding amount are required.' };
   }
 
+  const fs = deps?.firestore || adminFirestore;
+
   // 1. Resolve target customer from Firestore
-  const targetRecord = await resolveRecipientUser(targetUserId);
+  const targetRecord = await resolveRecipientUser(
+    targetUserId,
+    deps?.firestore
+      ? { firestore: deps.firestore, isAdminConfigured: deps.isAdminConfigured || (() => true) }
+      : deps
+  );
   if (!targetRecord || !targetRecord.success || !targetRecord.uid) {
     return { success: false, error: targetRecord?.error || `Customer "${targetUserId}" not found in Monvera directory.` };
   }
@@ -4245,8 +4548,8 @@ export async function executeServerAdminDevFunding(params: AdminDevFundingParams
 
   const finalRef = referenceId || `MVB-DEV-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
   const txId = `tx_dev_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-  const accRef = adminFirestore.collection('accounts').doc(targetUid);
-  const txRef = adminFirestore.collection('transactions').doc(txId);
+  const accRef = fs.collection('accounts').doc(targetUid);
+  const txRef = fs.collection('transactions').doc(txId);
 
   const isSavings = targetAccountType === 'SAVINGS';
   const targetType = isSavings ? 'SAVINGS' : 'CHECKING';
@@ -4255,12 +4558,20 @@ export async function executeServerAdminDevFunding(params: AdminDevFundingParams
   let finalMetrics: BalanceMetrics | null = null;
   let isDuplicate = false;
   let outboxWriteResult: WrittenOutboxBatchResult | null = null;
+  let abortedConflict: { errorCode: string; error: string } | null = null;
 
   try {
-    await adminFirestore.runTransaction(async (transaction) => {
+    await fs.runTransaction(async (transaction) => {
+      isDuplicate = false;
+      finalTx = null;
+      finalMetrics = null;
+      outboxWriteResult = null;
+      abortedConflict = null;
+      const attemptNowIso = new Date().toISOString();
+
       // 1. Check idempotency: by referenceNumber or paymentProviderRef
       const existingRefQuery = await transaction.get(
-        adminFirestore.collection('transactions').where('referenceNumber', '==', finalRef).limit(1)
+        fs.collection('transactions').where('referenceNumber', '==', finalRef).limit(1)
       );
 
       if (!existingRefQuery.empty) {
@@ -4289,7 +4600,7 @@ export async function executeServerAdminDevFunding(params: AdminDevFundingParams
 
       // Also check paymentProviderRef
       const existingProvQuery = await transaction.get(
-        adminFirestore.collection('transactions').where('paymentProviderRef', '==', finalRef).limit(1)
+        fs.collection('transactions').where('paymentProviderRef', '==', finalRef).limit(1)
       );
 
       if (!existingProvQuery.empty) {
@@ -4316,16 +4627,44 @@ export async function executeServerAdminDevFunding(params: AdminDevFundingParams
         }
       }
 
-      // 2. Read target account
-      const accSnap = await transaction.get(accRef);
+      // 2. Resolve target authoritative UID account & optional legacy migration
+      const migrationRes = await resolveAndMigrateAuthoritativeAccountInTransaction({
+        transaction,
+        fs,
+        userId: targetUid,
+        nowIso: attemptNowIso,
+        fallbackAccountNumber: targetAcc,
+        fallbackEmail: targetData?.email,
+        operationContext: 'admin_dev_funding',
+        actorUid: adminId,
+      });
+
+      if (migrationRes.status === 'CONFLICT') {
+        migrationRes.applyConflictFlagsInTransaction(transaction);
+        abortedConflict = {
+          errorCode: 'ACCOUNT_RECONCILIATION_REQUIRED',
+          error:
+            migrationRes.conflictReason ||
+            'Account balance conflict requires manual reconciliation before dev funding.',
+        };
+        finalTx = null;
+        return;
+      }
+
+      if (migrationRes.status === 'OWNERSHIP_REJECTED') {
+        throw new Error(
+          `LEGACY_OWNERSHIP_VERIFICATION_FAILED: ${migrationRes.ownershipError || 'Legacy account ownership verification failed.'}`
+        );
+      }
+
       let currentChecking = 0;
       let currentSavings = 0;
       let currentInvested = 0;
       let currentAccrued = 0;
       let accountsList: BankAccount[] = [];
 
-      if (accSnap.exists) {
-        const d = accSnap.data()!;
+      if (migrationRes.status !== 'MISSING' && migrationRes.authoritativeData) {
+        const d = migrationRes.authoritativeData;
         currentChecking = Number(d.checkingBalance ?? d.availableBalance ?? 0);
         currentSavings = Number(d.savingsBalance ?? d.savings ?? 0);
         currentInvested = Number(d.investedBalance ?? d.investmentBalance ?? 0);
@@ -4404,7 +4743,7 @@ export async function executeServerAdminDevFunding(params: AdminDevFundingParams
         minimumFractionDigits: 2,
         maximumFractionDigits: 2,
       });
-      const devFundingOutboxBatch = await prepareNotificationOutboxBatch(transaction, adminFirestore, [
+      const devFundingOutboxBatch = await prepareNotificationOutboxBatch(transaction, fs, [
         {
           userId: targetUid,
           transactionId: finalTx.id,
@@ -4432,16 +4771,18 @@ export async function executeServerAdminDevFunding(params: AdminDevFundingParams
         },
       ]);
 
-      // Atomic commit: update target account
+      // Atomic commit: update authoritative target account & retire legacy doc (if migrated)
       transaction.set(
         accRef,
         {
           userId: targetUid,
           ...finalMetrics,
+          ...migrationRes.uidMigrationFields,
           updatedAt: nowIso,
         },
         { merge: true }
       );
+      migrationRes.applyLegacyRetirementInTransaction(transaction);
 
       // Atomic commit: create transaction ledger document & durable notification outbox record
       transaction.set(txRef, finalTx, { merge: true });
@@ -4450,6 +4791,13 @@ export async function executeServerAdminDevFunding(params: AdminDevFundingParams
         devFundingOutboxBatch
       );
     });
+    if (abortedConflict) {
+      return {
+        success: false,
+        errorCode: abortedConflict.errorCode,
+        error: abortedConflict.error,
+      };
+    }
 
     if (finalTx) {
       if (!isDuplicate) {
@@ -4498,10 +4846,18 @@ export async function executeServerAdminDevFunding(params: AdminDevFundingParams
 
     return { success: false, error: 'Admin dev funding completed without returning transaction record.' };
   } catch (err: any) {
+    const errMsg = err?.message || String(err);
     console.error('[executeServerAdminDevFunding] Transaction failed:', err);
+    if (errMsg.includes('LEGACY_OWNERSHIP_VERIFICATION_FAILED:')) {
+      return {
+        success: false,
+        errorCode: 'LEGACY_OWNERSHIP_VERIFICATION_FAILED',
+        error: errMsg.replace('LEGACY_OWNERSHIP_VERIFICATION_FAILED:', '').trim(),
+      };
+    }
     return {
       success: false,
-      error: err?.message || 'Server admin dev funding failed.',
+      error: errMsg || 'Server admin dev funding failed.',
     };
   }
 }
@@ -4614,6 +4970,7 @@ export interface LoanDisbursementResult {
   balanceMetrics?: BalanceMetrics;
   notification?: NotificationItem;
   isDuplicate?: boolean;
+  errorCode?: string;
   error?: string;
 }
 
@@ -4639,11 +4996,17 @@ export async function executeServerLoanDisbursement(
   let finalNotif: NotificationItem | null = null;
   let isDuplicate = false;
   let outboxWriteResult: WrittenOutboxBatchResult | null = null;
+  let abortedConflict: { errorCode: string; error: string } | null = null;
 
   try {
     await fs.runTransaction(async (transaction) => {
       isDuplicate = false;
+      finalLoan = null;
+      finalTx = null;
+      finalMetrics = null;
+      finalNotif = null;
       outboxWriteResult = null;
+      abortedConflict = null;
 
       // 1. Reads
       const loanSnap = await transaction.get(loanRef);
@@ -4730,6 +5093,37 @@ export async function executeServerLoanDisbursement(
       const monthlyPayment = Number((totalRepay / termMonths).toFixed(2));
       const maturityDate = new Date(Date.now() + termMonths * 30 * 24 * 60 * 60 * 1000).toISOString();
 
+      // Resolve & atomically plan migration from verified legacy PAN doc -> authoritative accounts/{uid}
+      const migrationRes = await resolveAndMigrateAuthoritativeAccountInTransaction({
+        transaction,
+        fs,
+        userId: targetUserId,
+        nowIso: now,
+        prefetchedUidAccSnap: accSnap,
+        fallbackAccountNumber: loanData.permanentAccountNumber || fallbackUser?.permanentAccountNumber,
+        fallbackEmail: loanData.applicantEmail || fallbackUser?.email,
+        operationContext: 'loan_disbursement',
+        actorUid: adminId,
+      });
+
+      if (migrationRes.status === 'CONFLICT') {
+        migrationRes.applyConflictFlagsInTransaction(transaction);
+        abortedConflict = {
+          errorCode: 'ACCOUNT_RECONCILIATION_REQUIRED',
+          error:
+            migrationRes.conflictReason ||
+            'Account balance conflict requires manual reconciliation before loan disbursement.',
+        };
+        finalLoan = null;
+        return;
+      }
+
+      if (migrationRes.status === 'OWNERSHIP_REJECTED') {
+        throw new Error(
+          `LEGACY_OWNERSHIP_VERIFICATION_FAILED: ${migrationRes.ownershipError || 'Legacy account ownership verification failed.'}`
+        );
+      }
+
       // Read current account balances
       let currentChecking = 0;
       let currentSavings = 0;
@@ -4740,8 +5134,8 @@ export async function executeServerLoanDisbursement(
       let creditedLoans: string[] = [];
       let userAcc = loanData.permanentAccountNumber || '1000000000';
 
-      if (accSnap.exists) {
-        const ad = accSnap.data()!;
+      if (migrationRes.status !== 'MISSING' && migrationRes.authoritativeData) {
+        const ad = migrationRes.authoritativeData;
         currentChecking = Number(ad.checkingBalance ?? ad.availableBalance ?? 0);
         currentSavings = Number(ad.savingsBalance ?? ad.savings ?? 0);
         currentInvested = Number(ad.investedBalance ?? ad.investmentBalance ?? 0);
@@ -4913,17 +5307,19 @@ export async function executeServerLoanDisbursement(
         },
       ]);
 
-      // 3. Atomically write updated account balance
+      // 3. Atomically write updated authoritative account balance & retire legacy doc (if migrated)
       transaction.set(
         accRef,
         {
           userId: targetUserId,
           ...finalMetrics,
           creditedLoans,
+          ...migrationRes.uidMigrationFields,
           updatedAt: now,
         },
         { merge: true }
       );
+      migrationRes.applyLegacyRetirementInTransaction(transaction);
 
       // 4. Atomically update loan record
       transaction.set(loanRef, finalLoan, { merge: true });
@@ -4935,6 +5331,13 @@ export async function executeServerLoanDisbursement(
       transaction.set(notifRef, finalNotif, { merge: true });
       outboxWriteResult = writePreparedNotificationOutboxBatchInTransaction(transaction, loanDisbOutboxBatch);
     });
+    if (abortedConflict) {
+      return {
+        success: false,
+        errorCode: abortedConflict.errorCode,
+        error: abortedConflict.error,
+      };
+    }
     if (finalTx && !isDuplicate) {
       reportOutboxPreparationIssues('executeServerLoanDisbursement', finalTx.id, outboxWriteResult);
     }
@@ -4952,10 +5355,13 @@ export async function executeServerLoanDisbursement(
 
     return { success: false, error: 'Disbursement completed without returning loan record.' };
   } catch (err: any) {
+    const errMsg = err?.message || String(err);
+    const codeMatch = errMsg.match(/^([A-Z_]+):\s*/);
     console.error('[executeServerLoanDisbursement] Error:', err);
     return {
       success: false,
-      error: err?.message || 'Server loan disbursement failed.',
+      errorCode: codeMatch ? codeMatch[1] : undefined,
+      error: errMsg.replace(/^[A-Z_]+:\s*/, '') || 'Server loan disbursement failed.',
     };
   }
 }
@@ -4978,6 +5384,7 @@ export interface LoanRepaymentResult {
   balanceMetrics?: BalanceMetrics;
   remainingBalance?: number;
   isDuplicate?: boolean;
+  errorCode?: string;
   error?: string;
 }
 
@@ -5017,6 +5424,7 @@ export async function executeServerLoanRepayment(
   let finalRemaining: number = 0;
   let isDuplicate = false;
   let outboxWriteResult: WrittenOutboxBatchResult | null = null;
+  let abortedConflict: { errorCode: string; error: string } | null = null;
 
   const finalRef = referenceNumber || `MVB-RP-${loanId}-${Math.round(repayAmount * 100)}-${Date.now()}`;
   const cleanRepKeyRaw = finalRef.replace(/[^a-zA-Z0-9_-]/g, '');
@@ -5035,6 +5443,7 @@ export async function executeServerLoanRepayment(
       finalMetrics = null;
       finalRemaining = 0;
       outboxWriteResult = null;
+      abortedConflict = null;
 
       // Check idempotency if referenceNumber was passed
       if (referenceNumber) {
@@ -5118,13 +5527,43 @@ export async function executeServerLoanRepayment(
         );
       }
 
-      // 2. Read authoritative accounts/{userId}
-      const accSnap = await transaction.get(accRef);
-      if (!accSnap.exists) {
+      // 2. Resolve authoritative accounts/{userId} & optional legacy migration
+      const migrationRes = await resolveAndMigrateAuthoritativeAccountInTransaction({
+        transaction,
+        fs,
+        userId,
+        nowIso: now,
+        prefetchedUserSnap: userDocSnap,
+        fallbackAccountNumber: loanData.permanentAccountNumber,
+        fallbackEmail: userData?.email,
+        operationContext: 'loan_repayment',
+        actorUid: userId,
+        actorEmail: userData?.email,
+      });
+
+      if (migrationRes.status === 'CONFLICT') {
+        migrationRes.applyConflictFlagsInTransaction(transaction);
+        abortedConflict = {
+          errorCode: 'ACCOUNT_RECONCILIATION_REQUIRED',
+          error:
+            migrationRes.conflictReason ||
+            'Account balance conflict requires manual reconciliation before loan repayment.',
+        };
+        finalLoan = null;
+        return;
+      }
+
+      if (migrationRes.status === 'OWNERSHIP_REJECTED') {
+        throw new Error(
+          `LEGACY_OWNERSHIP_VERIFICATION_FAILED: ${migrationRes.ownershipError || 'Legacy account ownership verification failed.'}`
+        );
+      }
+
+      if (migrationRes.status === 'MISSING' || !migrationRes.authoritativeData) {
         throw new Error('ACCOUNT_NOT_FOUND: User account record not found in Firestore.');
       }
 
-      const ad = accSnap.data()!;
+      const ad = migrationRes.authoritativeData;
       const currentChecking = Number(ad.checkingBalance ?? ad.availableBalance ?? 0);
       const currentSavings = Number(ad.savingsBalance ?? ad.savings ?? 0);
       const currentInvested = Number(ad.investedBalance ?? ad.investmentBalance ?? 0);
@@ -5299,16 +5738,18 @@ export async function executeServerLoanRepayment(
         },
       ]);
 
-      // 4. Atomically commit account debit
+      // 4. Atomically commit authoritative account debit & retire legacy doc (if migrated)
       transaction.set(
         accRef,
         {
           userId,
           ...finalMetrics,
+          ...migrationRes.uidMigrationFields,
           updatedAt: now,
         },
         { merge: true }
       );
+      migrationRes.applyLegacyRetirementInTransaction(transaction);
 
       // 5. Atomically commit loan update
       transaction.set(loanRef, finalLoan, { merge: true });
@@ -5320,6 +5761,13 @@ export async function executeServerLoanRepayment(
       transaction.set(notifRef, notifItem, { merge: true });
       outboxWriteResult = writePreparedNotificationOutboxBatchInTransaction(transaction, loanRepayOutboxBatch);
     });
+    if (abortedConflict) {
+      return {
+        success: false,
+        errorCode: abortedConflict.errorCode,
+        error: abortedConflict.error,
+      };
+    }
     if (finalLoan && !isDuplicate && finalTx) {
       reportOutboxPreparationIssues('executeServerLoanRepayment', finalTx.id, outboxWriteResult);
     }
@@ -5338,9 +5786,11 @@ export async function executeServerLoanRepayment(
     return { success: false, error: 'Loan repayment completed without returning record.' };
   } catch (err: any) {
     const errMsg = err?.message || String(err);
+    const codeMatch = errMsg.match(/^([A-Z_]+):\s*/);
     console.error('[executeServerLoanRepayment] Error:', errMsg);
     return {
       success: false,
+      errorCode: codeMatch ? codeMatch[1] : undefined,
       error: errMsg.replace(/^[A-Z_]+:\s*/, ''),
     };
   }
@@ -5459,6 +5909,7 @@ export async function executeServerInvestmentCreation(
   let finalNotif: NotificationItem | null = null;
   let isDuplicate = false;
   let outboxWriteResult: WrittenOutboxBatchResult | null = null;
+  let abortedConflict: { errorCode: string; error: string } | null = null;
 
   try {
     await fs.runTransaction(async (transaction) => {
@@ -5468,6 +5919,7 @@ export async function executeServerInvestmentCreation(
       finalMetrics = null;
       finalNotif = null;
       outboxWriteResult = null;
+      abortedConflict = null;
 
       // 1. User-scoped idempotency check (prevents global collisions across different customers)
       if (idempRef && cleanClientReqId) {
@@ -5542,13 +5994,43 @@ export async function executeServerInvestmentCreation(
         }
       }
 
-      // 2. Read authoritative accounts/{userId} & verify account ownership inside transaction
-      const accSnap = await transaction.get(accRef);
-      if (!accSnap.exists) {
+      // 2. Resolve authoritative accounts/{userId} & verify account/legacy ownership inside transaction
+      const migrationRes = await resolveAndMigrateAuthoritativeAccountInTransaction({
+        transaction,
+        fs,
+        userId: cleanUserId,
+        nowIso,
+        prefetchedUserSnap: userDocSnap,
+        fallbackAccountNumber: userAccountNumber,
+        fallbackEmail: userData?.email || fallbackUser?.email,
+        operationContext: 'investment_creation',
+        actorUid: cleanUserId,
+        actorEmail: userData?.email,
+      });
+
+      if (migrationRes.status === 'CONFLICT') {
+        migrationRes.applyConflictFlagsInTransaction(transaction);
+        abortedConflict = {
+          errorCode: 'ACCOUNT_RECONCILIATION_REQUIRED',
+          error:
+            migrationRes.conflictReason ||
+            'Account balance conflict requires manual reconciliation before creating a term investment.',
+        };
+        finalInvestment = null;
+        return;
+      }
+
+      if (migrationRes.status === 'OWNERSHIP_REJECTED') {
+        throw new Error(
+          `LEGACY_OWNERSHIP_VERIFICATION_FAILED: ${migrationRes.ownershipError || 'Legacy account ownership verification failed.'}`
+        );
+      }
+
+      if (migrationRes.status === 'MISSING' || !migrationRes.authoritativeData) {
         throw new Error('ACCOUNT_NOT_FOUND: User account record not found in Firestore.');
       }
 
-      const ad = accSnap.data()!;
+      const ad = migrationRes.authoritativeData;
       if (ad.userId && ad.userId !== cleanUserId) {
         throw new Error('FORBIDDEN: Account ownership verification failed.');
       }
@@ -5740,16 +6222,18 @@ export async function executeServerInvestmentCreation(
         },
       ]);
 
-      // 5. Atomically commit account debit
+      // 5. Atomically commit authoritative account debit & retire legacy doc (if migrated)
       transaction.set(
         accRef,
         {
           userId: cleanUserId,
           ...finalMetrics,
+          ...migrationRes.uidMigrationFields,
           updatedAt: nowIso,
         },
         { merge: true }
       );
+      migrationRes.applyLegacyRetirementInTransaction(transaction);
 
       // 6. Atomically create investment document
       transaction.set(invRef, finalInvestment, { merge: true });
@@ -5772,6 +6256,13 @@ export async function executeServerInvestmentCreation(
       transaction.set(notifRef, finalNotif, { merge: true });
       outboxWriteResult = writePreparedNotificationOutboxBatchInTransaction(transaction, invCreateOutboxBatch);
     });
+    if (abortedConflict) {
+      return {
+        success: false,
+        errorCode: abortedConflict.errorCode,
+        error: abortedConflict.error,
+      };
+    }
     if (finalInvestment && !isDuplicate && finalTx) {
       reportOutboxPreparationIssues('executeServerInvestmentCreation', finalTx.id, outboxWriteResult);
     }
@@ -5858,11 +6349,17 @@ export async function executeServerInvestmentMaturity(
   let payoutTotal = 0;
   let isDuplicate = false;
   let outboxWriteResult: WrittenOutboxBatchResult | null = null;
+  let abortedConflict: { errorCode: string; error: string } | null = null;
 
   try {
     await fs.runTransaction(async (transaction) => {
       isDuplicate = false;
+      finalInvestment = null;
+      finalTx = null;
+      finalMetrics = null;
+      payoutTotal = 0;
       outboxWriteResult = null;
+      abortedConflict = null;
 
       // 1. Read investment document
       const invSnap = await transaction.get(invRef);
@@ -5922,13 +6419,39 @@ export async function executeServerInvestmentMaturity(
         );
       }
 
-      // 5. Read owner's account & verify ownership
-      const accSnap = await transaction.get(accRef);
-      if (!accSnap.exists) {
+      // 5. Resolve owner's authoritative account & optional legacy migration inside transaction
+      const migrationRes = await resolveAndMigrateAuthoritativeAccountInTransaction({
+        transaction,
+        fs,
+        userId: effectiveOwnerId,
+        nowIso,
+        operationContext: 'investment_maturity',
+        actorUid: cleanUserId || effectiveOwnerId,
+      });
+
+      if (migrationRes.status === 'CONFLICT') {
+        migrationRes.applyConflictFlagsInTransaction(transaction);
+        abortedConflict = {
+          errorCode: 'ACCOUNT_RECONCILIATION_REQUIRED',
+          error:
+            migrationRes.conflictReason ||
+            'Account balance conflict requires manual reconciliation before settling matured investment.',
+        };
+        finalInvestment = null;
+        return;
+      }
+
+      if (migrationRes.status === 'OWNERSHIP_REJECTED') {
+        throw new Error(
+          `LEGACY_OWNERSHIP_VERIFICATION_FAILED: ${migrationRes.ownershipError || 'Legacy account ownership verification failed.'}`
+        );
+      }
+
+      if (migrationRes.status === 'MISSING' || !migrationRes.authoritativeData) {
         throw new Error('ACCOUNT_NOT_FOUND: User account record not found in Firestore.');
       }
 
-      const ad = accSnap.data()!;
+      const ad = migrationRes.authoritativeData;
       if (ad.userId && ad.userId !== effectiveOwnerId) {
         throw new Error('FORBIDDEN: Account ownership verification failed.');
       }
@@ -6062,16 +6585,18 @@ export async function executeServerInvestmentMaturity(
         },
       ]);
 
-      // 7. Atomically commit account credit
+      // 7. Atomically commit authoritative account credit & retire legacy doc (if migrated)
       transaction.set(
         accRef,
         {
           userId: effectiveOwnerId,
           ...finalMetrics,
+          ...migrationRes.uidMigrationFields,
           updatedAt: nowIso,
         },
         { merge: true }
       );
+      migrationRes.applyLegacyRetirementInTransaction(transaction);
 
       // 8. Atomically update investment status
       transaction.set(invRef, finalInvestment, { merge: true });
@@ -6083,6 +6608,13 @@ export async function executeServerInvestmentMaturity(
       transaction.set(notifRef, notifItem, { merge: true });
       outboxWriteResult = writePreparedNotificationOutboxBatchInTransaction(transaction, maturityOutboxBatch);
     });
+    if (abortedConflict) {
+      return {
+        success: false,
+        errorCode: abortedConflict.errorCode,
+        error: abortedConflict.error,
+      };
+    }
     if (finalInvestment && !isDuplicate && finalTx) {
       reportOutboxPreparationIssues('executeServerInvestmentMaturity', finalTx.id, outboxWriteResult);
     }

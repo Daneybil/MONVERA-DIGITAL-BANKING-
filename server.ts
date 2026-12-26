@@ -31,13 +31,16 @@ import {
   maskAccountNumber,
   resolveCustomerNotificationContext,
 } from './server/services/notificationStore';
-import { UserProfile, InvestmentTermDays, LoanApplication, AdminSystemOverview } from './src/types';
+import { UserProfile, InvestmentTermDays, LoanApplication, AdminSystemOverview, AdminAuditLog } from './src/types';
 import {
   sanitizeAccountNumber,
   hasAnyPositiveBalance,
+  hasExplicitLegacyMigrationCompleted,
+  isLegacyAccountRetired,
   selectAuthoritativeAccountDocData,
   normalizeBalanceMetricsFromDoc,
 } from './src/utils/balancePersistence';
+import { migrateLegacyAccountToUid } from './server/accountMigration';
 import { getStripe, isStripeConfigured } from './server/stripe';
 import { requireFirebaseAuth, optionalFirebaseAuth, requireAdminAuth, isCallerAdministrator, getConfiguredAdminEmails, AuthenticatedRequest, createAdminSessionToken, verifyAdminSessionToken } from './server/authMiddleware';
 import { adminAuth, adminFirestore, isFirebaseAdminConfigured, getFirebaseAdminDiagnostics } from './server/firebaseAdmin';
@@ -83,6 +86,7 @@ import {
   classifyFirestoreReadError,
 } from './server/firestoreTransactions';
 import { evaluateAndProcessWelcomeReward, getAllWelcomeRewardsAdmin } from './server/welcomeRewardService';
+import { createGrantRouter } from './server/grantRoutes';
 
 const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
@@ -202,23 +206,39 @@ export async function handleGetAuthMe(
   let balanceMetrics: any = null;
   try {
     const accSnap = await fs.collection('accounts').doc(userId).get();
-    if (accSnap.exists) {
-      const ad = accSnap.data()!;
-      const chk = Number(ad.checkingBalance ?? 0);
-      const sav = Number(ad.savingsBalance ?? ad.savings ?? 0);
-      const inv = Number(ad.investedBalance ?? ad.investmentBalance ?? 0);
-      const accrued = Number(ad.accruedEarnings ?? 0);
-      balanceMetrics = {
-        checkingBalance: chk,
-        savingsBalance: sav,
-        investedBalance: inv,
-        accruedEarnings: accrued,
-        totalBalance: Number(ad.totalBalance ?? (chk + sav + inv + accrued)),
-        availableBalance: Number(ad.availableBalance ?? chk),
-        pendingBalance: Number(ad.pendingBalance ?? 0),
-        loanBalance: Number(ad.loanBalance ?? 0),
-        accounts: ad.accounts || [],
-      };
+    const uidExists = accSnap.exists;
+    const uidData = uidExists ? accSnap.data()! : null;
+
+    let legacyExists = false;
+    let legacyData: Record<string, any> | null = null;
+    let resolvedAccountNumber = sanitizeAccountNumber(
+      uidData?.permanentAccountNumber || user.permanentAccountNumber || (user as any).accountNumber
+    );
+
+    if (!uidExists || (!hasAnyPositiveBalance(uidData) && !hasExplicitLegacyMigrationCompleted(uidData))) {
+      if (resolvedAccountNumber && resolvedAccountNumber !== userId) {
+        try {
+          const legacySnap = await fs.collection('accounts').doc(resolvedAccountNumber).get();
+          if (legacySnap.exists) {
+            legacyExists = true;
+            legacyData = legacySnap.data()!;
+          }
+        } catch {}
+      }
+    }
+
+    const selection = selectAuthoritativeAccountDocData({
+      uid: userId,
+      uidExists,
+      uidData,
+      legacyAccNumber: resolvedAccountNumber || undefined,
+      legacyExists,
+      legacyData,
+      userEmail: user.email,
+    });
+
+    if (selection.source !== 'none' && selection.data) {
+      balanceMetrics = normalizeBalanceMetricsFromDoc(userId, selection.data, resolvedAccountNumber || undefined);
     } else if (db.users.has(user.id)) {
       balanceMetrics = db.getUserBalanceMetrics(user.id);
     }
@@ -443,6 +463,11 @@ export async function handleAuthRegister(
       pendingBalance: 0,
       loanBalance: 0,
       permanentAccountNumber,
+      legacyMigrationCompleted: true,
+      migratedFromLegacyAccount: null,
+      legacyMigrationCompletedAt: nowIso,
+      legacyMigrationStatus: 'NO_LEGACY_DOC',
+      legacyReconciliationRequired: false,
       accounts: [
         {
           id: chkId,
@@ -479,36 +504,92 @@ export async function handleAuthRegister(
       updatedAt: nowIso,
     };
 
-    // Mandatory authoritative Firestore accounts/{userId} provisioning; never overwrite existing balances
+    // Mandatory authoritative Firestore accounts/{userId} provisioning;
+    // consolidate any owned unretired legacy accounts/{pan} atomically before creating a $0 doc.
     let persistedAccData: Record<string, any>;
     const hadExistingAccountDoc = existingAccSnap.exists && Boolean(existingAccData);
     let accountWasNewlyCreated = false;
-    if (hadExistingAccountDoc && existingAccData) {
-      persistedAccData = existingAccData;
-    } else {
-      if (typeof (accRef as any).create === 'function') {
-        try {
-          await (accRef as any).create(initialAccountDoc);
-          persistedAccData = initialAccountDoc;
-          accountWasNewlyCreated = true;
-        } catch (createErr: any) {
-          const code = createErr?.code;
-          const msg = String(createErr?.message || '');
-          if (code === 6 || code === 'ALREADY_EXISTS' || msg.includes('ALREADY_EXISTS')) {
-            const reReadSnap = await accRef.get();
-            if (!reReadSnap.exists) {
+    let handledViaLegacyMigration = false;
+
+    if (
+      typeof (fs as any).runTransaction === 'function' &&
+      permanentAccountNumber &&
+      permanentAccountNumber !== userId &&
+      (!hadExistingAccountDoc || (existingAccData && !hasExplicitLegacyMigrationCompleted(existingAccData)))
+    ) {
+      let legacyCandidateSnap: any = null;
+      try {
+        legacyCandidateSnap = await fs.collection('accounts').doc(permanentAccountNumber).get();
+      } catch {
+        legacyCandidateSnap = null;
+      }
+
+      if (legacyCandidateSnap?.exists && !isLegacyAccountRetired(legacyCandidateSnap.data())) {
+        const migRes = await migrateLegacyAccountToUid({
+          fs,
+          userId,
+          fallbackAccountNumber: permanentAccountNumber,
+          fallbackEmail: cleanEmail,
+          nowIso,
+          operationContext: isRecoveryAttempt ? 'auth_register_recovery' : 'auth_register',
+        });
+
+        if (migRes.status === 'CONFLICT') {
+          return res.status(409).json({
+            success: false,
+            code: 'ACCOUNT_RECONCILIATION_REQUIRED',
+            errorCode: 'ACCOUNT_RECONCILIATION_REQUIRED',
+            error:
+              migRes.error ||
+              'Conflicting positive balances detected between UID and legacy account documents. Manual reconciliation is required.',
+          });
+        }
+
+        if (migRes.status === 'OWNERSHIP_REJECTED') {
+          return res.status(403).json({
+            success: false,
+            code: 'LEGACY_OWNERSHIP_VERIFICATION_FAILED',
+            errorCode: 'LEGACY_OWNERSHIP_VERIFICATION_FAILED',
+            error: migRes.error || 'Legacy account ownership verification failed.',
+          });
+        }
+
+        if ((migRes.status === 'MIGRATED' || migRes.status === 'ALREADY_MIGRATED') && migRes.authoritativeData) {
+          persistedAccData = migRes.authoritativeData;
+          accountWasNewlyCreated = !hadExistingAccountDoc;
+          handledViaLegacyMigration = true;
+        }
+      }
+    }
+
+    if (!handledViaLegacyMigration) {
+      if (hadExistingAccountDoc && existingAccData) {
+        persistedAccData = existingAccData;
+      } else {
+        if (typeof (accRef as any).create === 'function') {
+          try {
+            await (accRef as any).create(initialAccountDoc);
+            persistedAccData = initialAccountDoc;
+            accountWasNewlyCreated = true;
+          } catch (createErr: any) {
+            const code = createErr?.code;
+            const msg = String(createErr?.message || '');
+            if (code === 6 || code === 'ALREADY_EXISTS' || msg.includes('ALREADY_EXISTS')) {
+              const reReadSnap = await accRef.get();
+              if (!reReadSnap.exists) {
+                throw createErr;
+              }
+              persistedAccData = reReadSnap.data()!;
+              accountWasNewlyCreated = false;
+            } else {
               throw createErr;
             }
-            persistedAccData = reReadSnap.data()!;
-            accountWasNewlyCreated = false;
-          } else {
-            throw createErr;
           }
+        } else {
+          await accRef.set(initialAccountDoc);
+          persistedAccData = initialAccountDoc;
+          accountWasNewlyCreated = true;
         }
-      } else {
-        await accRef.set(initialAccountDoc);
-        persistedAccData = initialAccountDoc;
-        accountWasNewlyCreated = true;
       }
     }
 
@@ -1406,7 +1487,7 @@ export async function handleGetAccountBalance(
     let verifiedEmail: string | undefined;
     let userProfileExists = false;
 
-    if (!uidExists || !hasAnyPositiveBalance(uidData)) {
+    if (!uidExists || (!hasAnyPositiveBalance(uidData) && !hasExplicitLegacyMigrationCompleted(uidData))) {
       const userSnap = await fs.collection('users').doc(userId).get();
       userProfileExists = userSnap.exists;
       const userData = userSnap.exists ? userSnap.data() : null;
@@ -5950,9 +6031,109 @@ app.post('/api/admin/dev-topup', requireAdminAuth, (req: AuthenticatedRequest, r
   res.json(result);
 });
 
-app.get('/api/admin/audit-logs', requireAdminAuth, (req: AuthenticatedRequest, res: Response) => {
-  res.json({ auditLogs: db.auditLogs });
-});
+export interface AdminAuditLogsHandlerDeps {
+  firestore?: typeof adminFirestore;
+  isFirebaseAdminConfiguredFn?: typeof isFirebaseAdminConfigured;
+  memoryAuditLogs?: AdminAuditLog[];
+}
+
+function sanitizeAuditLogRecord(raw: Record<string, any>, fallbackId: string): AdminAuditLog {
+  const timestamp =
+    typeof raw.timestamp === 'string' && raw.timestamp.trim()
+      ? raw.timestamp.trim()
+      : typeof raw.createdAt === 'string' && raw.createdAt.trim()
+      ? raw.createdAt.trim()
+      : new Date(0).toISOString();
+
+  const normalizedResult: 'SUCCESS' | 'FAILED' =
+    String(raw.result || '').trim().toUpperCase() === 'FAILED' ? 'FAILED' : 'SUCCESS';
+
+  const entry: AdminAuditLog = {
+    id: String(raw.id || fallbackId),
+    adminId: String(raw.adminId || raw.actorUid || 'SYSTEM'),
+    adminName: String(raw.adminName || raw.actorEmail || raw.adminEmail || raw.actorUid || 'System'),
+    action: String(raw.action || 'SYSTEM_EVENT'),
+    reason: String(raw.reason || raw.details || 'Administrative compliance event'),
+    timestamp,
+    ipAddress: String(raw.ipAddress || '127.0.0.1'),
+    result: normalizedResult,
+  };
+
+  if (typeof raw.targetUserId === 'string' && raw.targetUserId.trim()) {
+    entry.targetUserId = raw.targetUserId.trim();
+  }
+  if (typeof raw.targetAccountNumber === 'string' && raw.targetAccountNumber.trim()) {
+    const rawAcc = raw.targetAccountNumber.trim();
+    entry.targetAccountNumber = rawAcc.includes('•') ? rawAcc : `•••• ${rawAcc.slice(-4)}`;
+  }
+  if (typeof raw.amount === 'number' && Number.isFinite(raw.amount)) {
+    entry.amount = raw.amount;
+  }
+
+  return entry;
+}
+
+export async function handleGetAdminAuditLogs(
+  _req: AuthenticatedRequest,
+  res: Response,
+  deps?: AdminAuditLogsHandlerDeps
+) {
+  const memoryLogs = Array.isArray(deps?.memoryAuditLogs) ? deps!.memoryAuditLogs : db.auditLogs;
+  const mergedMap = new Map<string, AdminAuditLog>();
+
+  const adminConfigured = deps?.firestore
+    ? true
+    : (deps?.isFirebaseAdminConfiguredFn || isFirebaseAdminConfigured)();
+  const fs = deps?.firestore || adminFirestore;
+
+  if (adminConfigured && fs) {
+    try {
+      const colRef = fs.collection('admin_audit_logs');
+      let snapshot: any;
+      if (typeof (colRef as any).orderBy === 'function') {
+        try {
+          snapshot = await (colRef as any).orderBy('timestamp', 'desc').limit(200).get();
+        } catch {
+          snapshot = await colRef.get();
+        }
+      } else {
+        snapshot = await colRef.get();
+      }
+
+      if (snapshot && Array.isArray(snapshot.docs)) {
+        for (const doc of snapshot.docs) {
+          const data = typeof doc.data === 'function' ? doc.data() || {} : {};
+          const sanitized = sanitizeAuditLogRecord(data, String(doc.id || `aud_${mergedMap.size}`));
+          mergedMap.set(sanitized.id, sanitized);
+        }
+      }
+    } catch (err) {
+      console.warn('[GET /api/admin/audit-logs] Failed reading Firestore admin_audit_logs, falling back cleanly:', err);
+    }
+  }
+
+  for (const log of memoryLogs) {
+    if (!log || typeof log !== 'object') continue;
+    const sanitized = sanitizeAuditLogRecord(log as Record<string, any>, String(log.id || `mem_${mergedMap.size}`));
+    if (!mergedMap.has(sanitized.id)) {
+      mergedMap.set(sanitized.id, sanitized);
+    }
+  }
+
+  const auditLogs = Array.from(mergedMap.values())
+    .sort((a, b) => {
+      const ta = new Date(a.timestamp).getTime();
+      const tb = new Date(b.timestamp).getTime();
+      return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+    })
+    .slice(0, 500);
+
+  return res.json({ auditLogs });
+}
+
+app.get('/api/admin/audit-logs', requireAdminAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleGetAdminAuditLogs(req, res)
+);
 
 export interface AdminTestOutboxHandlerDeps {
   firestore?: typeof adminFirestore;
@@ -6959,6 +7140,8 @@ app.post('/api/support/messages/read', optionalFirebaseAuth, async (req: Authent
 
   res.json({ success: true });
 });
+
+app.use(createGrantRouter());
 
 // --- API 404 CATCH-ALL (JSON) ---
 // Ensures unmatched /api/* endpoints always return JSON 404 rather than HTML SPA fallback

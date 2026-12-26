@@ -8,7 +8,8 @@ export type SafeNotificationAppView =
   | 'cards'
   | 'loans'
   | 'profile'
-  | 'business';
+  | 'business'
+  | 'grants';
 
 const ALLOWED_NOTIFICATION_VIEWS = new Set<SafeNotificationAppView>([
   'dashboard',
@@ -19,6 +20,7 @@ const ALLOWED_NOTIFICATION_VIEWS = new Set<SafeNotificationAppView>([
   'loans',
   'profile',
   'business',
+  'grants',
 ]);
 
 export type SafeNotificationAppModal =

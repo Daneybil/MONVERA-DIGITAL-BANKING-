@@ -1,0 +1,816 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Award,
+  CheckCircle2,
+  Clock,
+  Eye,
+  Filter,
+  Globe,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  X,
+  XCircle,
+  AlertCircle,
+  Banknote,
+  CreditCard,
+  History,
+} from 'lucide-react';
+import { grantApi } from '../../services/grantApi';
+import { useAuth } from '../../context/AuthContext';
+import {
+  MONVERA_GRANT_PROGRAMME_CONFIG,
+  type GrantAdminSummaryCounts,
+  type GrantApplicationAdminView,
+  type GrantApplicationStatus,
+  type GrantFundingReserveSummary,
+} from '../../types/grant';
+
+interface AdminGrantApplicationsViewProps {
+  onRefreshData?: () => void;
+}
+
+const STATUS_BADGE: Record<
+  GrantApplicationStatus,
+  { label: string; className: string }
+> = {
+  PENDING_REVIEW: {
+    label: 'Pending Review',
+    className: 'bg-amber-100 text-amber-900 border-amber-300',
+  },
+  UNDER_REVIEW: {
+    label: 'Under Review',
+    className: 'bg-sky-100 text-sky-900 border-sky-300',
+  },
+  APPROVED: {
+    label: 'Approved',
+    className: 'bg-emerald-100 text-emerald-900 border-emerald-300',
+  },
+  REJECTED: {
+    label: 'Rejected',
+    className: 'bg-rose-100 text-rose-900 border-rose-300',
+  },
+  PAYMENT_PROCESSING: {
+    label: 'Payment Processing',
+    className: 'bg-cyan-100 text-cyan-900 border-cyan-300',
+  },
+  PAID: {
+    label: 'Paid',
+    className: 'bg-emerald-600 text-white border-emerald-700',
+  },
+};
+
+function formatUsd(val?: number | null): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return '—';
+  return `$${val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function formatDate(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProps> = ({
+  onRefreshData,
+}) => {
+  const { refreshBalance } = useAuth();
+
+  const [applications, setApplications] = useState<GrantApplicationAdminView[]>([]);
+  const [summary, setSummary] = useState<GrantAdminSummaryCounts>({
+    total: 0,
+    pendingReview: 0,
+    underReview: 0,
+    approved: 0,
+    rejected: 0,
+    paymentProcessing: 0,
+    paid: 0,
+  });
+  const [fundingReserve, setFundingReserve] = useState<GrantFundingReserveSummary | null>(null);
+
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | GrantApplicationStatus>('ALL');
+
+  const [inspectApp, setInspectApp] = useState<GrantApplicationAdminView | null>(null);
+  const [actionModal, setActionModal] = useState<{
+    type: 'UNDER_REVIEW' | 'APPROVE' | 'REJECT' | 'PAYMENT_PROCESSING' | 'PAID';
+    app: GrantApplicationAdminView;
+  } | null>(null);
+  const [approvedAmountInput, setApprovedAmountInput] = useState<string>('');
+  const [rejectionReasonInput, setRejectionReasonInput] = useState<string>('');
+  const [reviewNotesInput, setReviewNotesInput] = useState<string>('');
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [actionFeedback, setActionFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  const loadGrantQueue = async () => {
+    setIsLoading(true);
+    setLoadError(null);
+    try {
+      const res = await grantApi.getAdminGrantApplications();
+      setApplications(res.applications || []);
+      setSummary(
+        res.summary || {
+          total: 0,
+          pendingReview: 0,
+          underReview: 0,
+          approved: 0,
+          rejected: 0,
+          paymentProcessing: 0,
+          paid: 0,
+        }
+      );
+      setFundingReserve(res.fundingReserve || null);
+    } catch (err: any) {
+      setLoadError(err?.message || 'Unable to retrieve grant applications from server.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadGrantQueue();
+  }, []);
+
+  const filteredApplications = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return applications.filter((app) => {
+      if (statusFilter !== 'ALL' && app.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        app.referenceNumber.toLowerCase().includes(q) ||
+        app.fullLegalName.toLowerCase().includes(q) ||
+        app.email.toLowerCase().includes(q) ||
+        app.phone.toLowerCase().includes(q) ||
+        app.country.toLowerCase().includes(q) ||
+        app.purpose.toLowerCase().includes(q) ||
+        app.permanentAccountNumber.toLowerCase().includes(q)
+      );
+    });
+  }, [applications, searchQuery, statusFilter]);
+
+  const openActionModal = (
+    type: 'UNDER_REVIEW' | 'APPROVE' | 'REJECT' | 'PAYMENT_PROCESSING' | 'PAID',
+    app: GrantApplicationAdminView
+  ) => {
+    setActionFeedback(null);
+    setApprovedAmountInput(String(app.approvedAmount ?? app.requestedAmount));
+    setRejectionReasonInput('');
+    setReviewNotesInput(app.reviewNotes || '');
+    setActionModal({ type, app });
+  };
+
+  const handleConfirmAction = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!actionModal || isSubmitting) return;
+
+    const { type, app } = actionModal;
+    setIsSubmitting(true);
+    setActionFeedback(null);
+
+    try {
+      if (type === 'UNDER_REVIEW' || type === 'APPROVE' || type === 'REJECT') {
+        let approvedAmount: number | undefined;
+        if (type === 'APPROVE') {
+          const parsed = Number(approvedAmountInput);
+          if (
+            !Number.isFinite(parsed) ||
+            parsed < MONVERA_GRANT_PROGRAMME_CONFIG.minAmountUsd ||
+            parsed > MONVERA_GRANT_PROGRAMME_CONFIG.maxAmountUsd
+          ) {
+            setActionFeedback({
+              type: 'error',
+              message: `Final approved amount must be between $${MONVERA_GRANT_PROGRAMME_CONFIG.minAmountUsd.toLocaleString('en-US')} and $${MONVERA_GRANT_PROGRAMME_CONFIG.maxAmountUsd.toLocaleString('en-US')} USD.`,
+            });
+            setIsSubmitting(false);
+            return;
+          }
+          if (parsed > app.requestedAmount) {
+            setActionFeedback({
+              type: 'error',
+              message: `Final approved amount cannot exceed the applicant's requested amount (${formatUsd(app.requestedAmount)}).`,
+            });
+            setIsSubmitting(false);
+            return;
+          }
+          approvedAmount = Number(parsed.toFixed(2));
+        }
+
+        if (type === 'REJECT' && rejectionReasonInput.trim().length < 5) {
+          setActionFeedback({
+            type: 'error',
+            message: 'A clear, non-empty rejection reason (at least 5 characters) is required.',
+          });
+          setIsSubmitting(false);
+          return;
+        }
+
+        const res = await grantApi.reviewGrantApplicationAdmin(app.id, {
+          decision: type,
+          approvedAmount,
+          rejectionReason: type === 'REJECT' ? rejectionReasonInput.trim() : undefined,
+          reviewNotes: reviewNotesInput.trim() || undefined,
+        });
+
+        setActionFeedback({ type: 'success', message: res.message });
+        if (inspectApp?.id === app.id) {
+          setInspectApp(res.application);
+        }
+        setActionModal(null);
+        await loadGrantQueue();
+        if (res.creditedNow) {
+          refreshBalance().catch(() => {});
+        }
+        onRefreshData?.();
+      } else {
+        const res = await grantApi.updateGrantPaymentStatusAdmin(app.id, {
+          paymentStatus: type,
+          reviewNotes: reviewNotesInput.trim() || undefined,
+        });
+        setActionFeedback({ type: 'success', message: res.message });
+        if (inspectApp?.id === app.id) {
+          setInspectApp(res.application);
+        }
+        setActionModal(null);
+        await loadGrantQueue();
+        if (res.creditedNow) {
+          refreshBalance().catch(() => {});
+        }
+        onRefreshData?.();
+      }
+    } catch (err: any) {
+      setActionFeedback({
+        type: 'error',
+        message: err?.message || 'Unable to complete action.',
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <div id="admin-grant-applications-view" className="space-y-6 animate-in fade-in duration-150">
+      {/* Header & Refresh */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <div className="w-10 h-10 rounded-xl bg-slate-900 text-amber-400 flex items-center justify-center shadow-sm">
+              <Award className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-xl sm:text-2xl font-black text-slate-950">Grant Applications</h2>
+              <p className="text-xs sm:text-sm text-slate-600 font-medium">
+                {MONVERA_GRANT_PROGRAMME_CONFIG.programmeName} — Review Queue &amp; Authorized Disbursement Control
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={loadGrantQueue}
+          disabled={isLoading}
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-60 self-start sm:self-auto"
+        >
+          <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
+          <span>Refresh Queue</span>
+        </button>
+      </div>
+
+      {/* Funding Reserve Safety Banner */}
+      <div
+        className={`p-4 rounded-2xl border-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+          fundingReserve?.fundingAuthorized
+            ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+            : 'bg-amber-50 border-amber-300 text-amber-950'
+        }`}
+      >
+        <div className="flex items-start sm:items-center gap-2.5">
+          {fundingReserve?.fundingAuthorized ? (
+            <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0" />
+          ) : (
+            <ShieldAlert className="w-5 h-5 text-amber-700 shrink-0" />
+          )}
+          <div>
+            <div className="font-black">
+              {fundingReserve?.fundingAuthorized
+                ? `Verified Grant Reserve Active (${fundingReserve.verifiedFundingSource})`
+                : 'Grant Funding Reserve Pending Formal Verification ($0.00 Authorized)'}
+            </div>
+            <p className="font-medium mt-0.5">
+              {fundingReserve?.fundingAuthorized
+                ? `Available authorized grant reserve: ${formatUsd(fundingReserve.availableBalance)} USD. Approved disbursements credit customer accounts atomically with idempotency protection.`
+                : 'Funding protection is active: approving an application records the approved amount and status safely, while balance crediting and Paid status remain locked until verified funding is provisioned.'}
+            </p>
+          </div>
+        </div>
+        <div className="font-mono font-black text-sm shrink-0">
+          Reserve: {formatUsd(fundingReserve?.availableBalance ?? 0)}
+        </div>
+      </div>
+
+      {/* Summary Counters */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        <div className="p-4 rounded-2xl bg-white border border-slate-200 shadow-xs">
+          <div className="text-[11px] font-bold uppercase text-slate-500">Total Applications</div>
+          <div className="text-2xl font-black font-mono text-slate-950 mt-1">{summary.total}</div>
+        </div>
+        <div className="p-4 rounded-2xl bg-amber-50/70 border border-amber-200 shadow-xs">
+          <div className="text-[11px] font-bold uppercase text-amber-800">Pending Review</div>
+          <div className="text-2xl font-black font-mono text-amber-950 mt-1">{summary.pendingReview}</div>
+        </div>
+        <div className="p-4 rounded-2xl bg-sky-50/70 border border-sky-200 shadow-xs">
+          <div className="text-[11px] font-bold uppercase text-sky-800">Under Review</div>
+          <div className="text-2xl font-black font-mono text-sky-950 mt-1">{summary.underReview}</div>
+        </div>
+        <div className="p-4 rounded-2xl bg-emerald-50/70 border border-emerald-200 shadow-xs">
+          <div className="text-[11px] font-bold uppercase text-emerald-800">Approved</div>
+          <div className="text-2xl font-black font-mono text-emerald-950 mt-1">{summary.approved}</div>
+        </div>
+        <div className="p-4 rounded-2xl bg-rose-50/70 border border-rose-200 shadow-xs">
+          <div className="text-[11px] font-bold uppercase text-rose-800">Rejected</div>
+          <div className="text-2xl font-black font-mono text-rose-950 mt-1">{summary.rejected}</div>
+        </div>
+        <div className="p-4 rounded-2xl bg-emerald-900 text-white border border-emerald-800 shadow-xs">
+          <div className="text-[11px] font-bold uppercase text-emerald-200">Paid Applications</div>
+          <div className="text-2xl font-black font-mono text-white mt-1">{summary.paid}</div>
+        </div>
+      </div>
+
+      {/* Feedback & Errors */}
+      {loadError && (
+        <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{loadError}</span>
+        </div>
+      )}
+
+      {actionFeedback && (
+        <div
+          className={`p-4 rounded-2xl border text-xs font-bold flex items-center justify-between gap-3 ${
+            actionFeedback.type === 'success'
+              ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+              : 'bg-rose-50 border-rose-300 text-rose-950'
+          }`}
+        >
+          <span>{actionFeedback.message}</span>
+          <button
+            type="button"
+            onClick={() => setActionFeedback(null)}
+            className="text-slate-600 hover:text-slate-900 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Search & Status Filters */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-xs">
+        <div className="relative flex-1 max-w-md">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <input
+            id="admin-grants-search"
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search reference, applicant, email, country, purpose..."
+            className="w-full pl-10 pr-4 py-2 rounded-xl border border-slate-300 text-xs font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-400"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Filter className="w-3.5 h-3.5 text-slate-500 mr-1" />
+          {(
+            [
+              { id: 'ALL', label: 'All' },
+              { id: 'PENDING_REVIEW', label: 'Pending' },
+              { id: 'UNDER_REVIEW', label: 'Under Review' },
+              { id: 'APPROVED', label: 'Approved' },
+              { id: 'REJECTED', label: 'Rejected' },
+              { id: 'PAYMENT_PROCESSING', label: 'Processing' },
+              { id: 'PAID', label: 'Paid' },
+            ] as const
+          ).map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              onClick={() => setStatusFilter(f.id)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                statusFilter === f.id
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+              }`}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Applications Table */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+        {isLoading ? (
+          <div className="p-10 text-center text-xs font-bold text-slate-500">
+            Loading grant applications...
+          </div>
+        ) : filteredApplications.length === 0 ? (
+          <div className="p-10 text-center text-xs font-bold text-slate-500">
+            No grant applications match your current filter.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-mono uppercase tracking-wider text-slate-600">
+                  <th className="py-3.5 px-4 font-bold">Reference</th>
+                  <th className="py-3.5 px-4 font-bold">Applicant</th>
+                  <th className="py-3.5 px-4 font-bold">Country</th>
+                  <th className="py-3.5 px-4 font-bold">Requested / Approved</th>
+                  <th className="py-3.5 px-4 font-bold">Purpose &amp; Eligibility</th>
+                  <th className="py-3.5 px-4 font-bold">Status</th>
+                  <th className="py-3.5 px-4 font-bold">Submitted</th>
+                  <th className="py-3.5 px-4 font-bold text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {filteredApplications.map((app) => {
+                  const badge = STATUS_BADGE[app.status];
+                  const canReview = app.status === 'PENDING_REVIEW' || app.status === 'UNDER_REVIEW';
+                  return (
+                    <tr key={app.id} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="py-4 px-4 align-top">
+                        <div className="font-mono font-black text-slate-950">{app.referenceNumber}</div>
+                        <div className="text-[11px] text-slate-500 font-mono">
+                          MVB •••• {app.permanentAccountNumber.slice(-4)}
+                        </div>
+                      </td>
+
+                      <td className="py-4 px-4 align-top">
+                        <div className="font-bold text-slate-950">{app.fullLegalName}</div>
+                        <div className="text-[11px] text-slate-600">{app.email}</div>
+                        <div className="text-[11px] text-slate-500">{app.phone}</div>
+                      </td>
+
+                      <td className="py-4 px-4 align-top">
+                        <span className="inline-flex items-center gap-1 font-semibold text-slate-800">
+                          <Globe className="w-3.5 h-3.5 text-slate-500" />
+                          <span>{app.country}</span>
+                        </span>
+                      </td>
+
+                      <td className="py-4 px-4 align-top font-mono">
+                        <div className="font-black text-slate-950">{formatUsd(app.requestedAmount)}</div>
+                        {app.approvedAmount !== null && (
+                          <div className="text-[11px] font-bold text-emerald-700 mt-0.5">
+                            Approved: {formatUsd(app.approvedAmount)}
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="py-4 px-4 align-top max-w-xs">
+                        <div className="font-semibold text-slate-900 truncate" title={app.purpose}>
+                          {app.purpose}
+                        </div>
+                        <div className="text-[11px] text-slate-600 mt-0.5 flex items-center gap-1">
+                          <CreditCard className="w-3 h-3 text-slate-400" />
+                          <span>Card: {app.debitCardNetwork}</span>
+                        </div>
+                        {app.reviewNotes && (
+                          <div className="text-[11px] text-slate-500 truncate mt-0.5" title={app.reviewNotes}>
+                            Note: {app.reviewNotes}
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="py-4 px-4 align-top">
+                        <span className={`inline-flex px-2.5 py-1 rounded-full text-[11px] font-bold border ${badge.className}`}>
+                          {badge.label}
+                        </span>
+                      </td>
+
+                      <td className="py-4 px-4 align-top text-slate-600 whitespace-nowrap">
+                        {formatDate(app.submittedAt)}
+                      </td>
+
+                      <td className="py-4 px-4 align-top text-right">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setInspectApp(app)}
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>Inspect</span>
+                          </button>
+
+                          {app.status === 'PENDING_REVIEW' && (
+                            <button
+                              type="button"
+                              onClick={() => openActionModal('UNDER_REVIEW', app)}
+                              className="px-2.5 py-1.5 rounded-lg bg-sky-100 hover:bg-sky-200 text-sky-900 font-bold cursor-pointer"
+                            >
+                              Under Review
+                            </button>
+                          )}
+
+                          {canReview && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openActionModal('APPROVE', app)}
+                                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                              >
+                                Approve
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openActionModal('REJECT', app)}
+                                className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
+                              >
+                                Reject
+                              </button>
+                            </>
+                          )}
+
+                          {app.status === 'APPROVED' && (
+                            <button
+                              type="button"
+                              onClick={() => openActionModal('PAYMENT_PROCESSING', app)}
+                              className="px-2.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-700 text-white font-bold cursor-pointer"
+                            >
+                              Process Payment
+                            </button>
+                          )}
+
+                          {(app.status === 'APPROVED' || app.status === 'PAYMENT_PROCESSING') && (
+                            <button
+                              type="button"
+                              onClick={() => openActionModal('PAID', app)}
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-amber-300 font-bold cursor-pointer"
+                            >
+                              Disburse &amp; Mark Paid
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Application Detail Modal */}
+      {inspectApp && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs">
+          <div className="bg-white rounded-3xl border border-slate-300 shadow-2xl max-w-3xl w-full max-h-[88vh] overflow-y-auto p-6 space-y-5">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
+              <div>
+                <div className="text-[11px] font-mono font-bold uppercase text-slate-500">
+                  Grant Application Dossier
+                </div>
+                <h3 className="text-xl font-black text-slate-950">{inspectApp.referenceNumber}</h3>
+                <div className="text-xs text-slate-600 font-medium mt-0.5">
+                  {inspectApp.fullLegalName} • {inspectApp.country}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectApp(null)}
+                className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-1">
+                <div className="font-bold text-slate-500 uppercase text-[10px]">Contact &amp; Account</div>
+                <div className="font-bold text-slate-900">{inspectApp.email}</div>
+                <div className="text-slate-700">{inspectApp.phone}</div>
+                <div className="text-slate-700">{inspectApp.residentialAddress}</div>
+                <div className="font-mono text-slate-600">
+                  Account Ref: {inspectApp.permanentAccountNumber}
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-1">
+                <div className="font-bold text-slate-500 uppercase text-[10px]">Financial &amp; Eligibility</div>
+                <div className="font-mono font-black text-slate-950">
+                  Requested: {formatUsd(inspectApp.requestedAmount)}
+                </div>
+                <div className="font-mono font-bold text-emerald-700">
+                  Approved: {formatUsd(inspectApp.approvedAmount)}
+                </div>
+                <div className="text-slate-700">
+                  Supported Card Confirmed: {inspectApp.hasSupportedDebitCard ? 'Yes' : 'No'} ({inspectApp.debitCardNetwork})
+                </div>
+                <div className="text-slate-700">
+                  Payment Status: {inspectApp.paymentStatus}
+                  {inspectApp.paymentReference ? ` (${inspectApp.paymentReference})` : ''}
+                </div>
+              </div>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
+              <div className="font-black text-slate-900">Purpose: {inspectApp.purpose}</div>
+              <p className="text-slate-700 whitespace-pre-wrap leading-relaxed">{inspectApp.explanation}</p>
+            </div>
+
+            {inspectApp.rejectionReason && (
+              <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-xs text-rose-950 space-y-1">
+                <div className="font-black uppercase text-rose-800">Rejection Explanation Sent to Customer</div>
+                <p className="font-semibold">{inspectApp.rejectionReason}</p>
+              </div>
+            )}
+
+            {inspectApp.creditHoldReason && (
+              <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-1">
+                <div className="font-black uppercase text-amber-800">Disbursement Hold Notice</div>
+                <p className="font-semibold">{inspectApp.creditHoldReason}</p>
+              </div>
+            )}
+
+            {(inspectApp.reviewedByEmail || inspectApp.reviewNotes) && (
+              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-xs space-y-1">
+                <div className="font-black text-slate-800">Reviewer Metadata &amp; Notes</div>
+                {inspectApp.reviewedByEmail && (
+                  <div className="text-slate-600">
+                    Reviewer: {inspectApp.reviewedByEmail} ({formatDate(inspectApp.reviewedAt)})
+                  </div>
+                )}
+                {inspectApp.reviewNotes && <div className="text-slate-800">{inspectApp.reviewNotes}</div>}
+              </div>
+            )}
+
+            {/* Audit Trail */}
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-black text-slate-900 uppercase">
+                <History className="w-4 h-4 text-slate-600" />
+                <span>Audit Trail</span>
+              </div>
+              <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                {(inspectApp.auditTrail || []).map((entry, idx) => (
+                  <div
+                    key={`${entry.timestamp}-${idx}`}
+                    className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] flex flex-col sm:flex-row sm:items-center justify-between gap-1"
+                  >
+                    <div>
+                      <span className="font-mono font-black text-slate-900">{entry.action}</span>
+                      {entry.details && <span className="text-slate-700 ml-2">{entry.details}</span>}
+                    </div>
+                    <span className="font-mono text-slate-500 shrink-0">
+                      {formatDate(entry.timestamp)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Review / Payment Action Modal */}
+      {actionModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs">
+          <form
+            onSubmit={handleConfirmAction}
+            className="bg-white rounded-3xl border border-slate-300 shadow-2xl max-w-lg w-full p-6 space-y-5"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-lg font-black text-slate-950">
+                  {actionModal.type === 'UNDER_REVIEW' && 'Mark Application Under Review'}
+                  {actionModal.type === 'APPROVE' && 'Approve Grant Application'}
+                  {actionModal.type === 'REJECT' && 'Reject Grant Application'}
+                  {actionModal.type === 'PAYMENT_PROCESSING' && 'Start Grant Payment Processing'}
+                  {actionModal.type === 'PAID' && 'Execute Grant Credit & Mark Paid'}
+                </h3>
+                <p className="text-xs text-slate-600 font-medium">
+                  {actionModal.app.referenceNumber} • {actionModal.app.fullLegalName} (Requested:{' '}
+                  {formatUsd(actionModal.app.requestedAmount)})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActionModal(null)}
+                className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {actionModal.type === 'APPROVE' && (
+              <div className="space-y-3">
+                <div className="space-y-1">
+                  <label htmlFor="admin-grant-approved-amount" className="block text-xs font-bold text-slate-800">
+                    Final Approved Grant Amount (USD) <span className="text-rose-600">*</span>
+                  </label>
+                  <input
+                    id="admin-grant-approved-amount"
+                    type="number"
+                    min={MONVERA_GRANT_PROGRAMME_CONFIG.minAmountUsd}
+                    max={Math.min(MONVERA_GRANT_PROGRAMME_CONFIG.maxAmountUsd, actionModal.app.requestedAmount)}
+                    step="0.01"
+                    required
+                    value={approvedAmountInput}
+                    onChange={(e) => setApprovedAmountInput(e.target.value)}
+                    className="w-full px-4 py-2.5 rounded-xl border border-slate-300 font-mono font-bold text-sm text-slate-950"
+                  />
+                  <p className="text-[11px] text-slate-500">
+                    Must be between $1,000.00 and {formatUsd(actionModal.app.requestedAmount)} (applicant&apos;s requested cap).
+                  </p>
+                </div>
+
+                {!fundingReserve?.fundingAuthorized && (
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-[11px] text-amber-950 font-semibold flex items-start gap-2">
+                    <Banknote className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <span>
+                      Funding Protection: Because verified grant funding reserve is currently $0.00, this approval will hold in{' '}
+                      <strong>Approved (Awaiting Authorized Funding)</strong> without crediting unverified funds.
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {actionModal.type === 'REJECT' && (
+              <div className="space-y-1.5">
+                <label htmlFor="admin-grant-rejection-reason" className="block text-xs font-bold text-slate-800">
+                  Rejection Reason (Visible to Customer) <span className="text-rose-600">*</span>
+                </label>
+                <textarea
+                  id="admin-grant-rejection-reason"
+                  rows={4}
+                  required
+                  minLength={5}
+                  value={rejectionReasonInput}
+                  onChange={(e) => setRejectionReasonInput(e.target.value)}
+                  placeholder="Provide a clear explanation that the customer will see on their dashboard..."
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-300 text-xs font-medium text-slate-950"
+                />
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label htmlFor="admin-grant-review-notes" className="block text-xs font-bold text-slate-800">
+                Internal Review Notes (Admin Only, Optional)
+              </label>
+              <textarea
+                id="admin-grant-review-notes"
+                rows={2}
+                value={reviewNotesInput}
+                onChange={(e) => setReviewNotesInput(e.target.value)}
+                placeholder="Optional compliance or review notes..."
+                className="w-full px-4 py-2 rounded-xl border border-slate-300 text-xs text-slate-900"
+              />
+            </div>
+
+            {actionFeedback?.type === 'error' && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold">
+                {actionFeedback.message}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setActionModal(null)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className={`px-5 py-2.5 rounded-xl text-xs font-black text-white cursor-pointer disabled:opacity-60 ${
+                  actionModal.type === 'REJECT'
+                    ? 'bg-rose-600 hover:bg-rose-700'
+                    : actionModal.type === 'APPROVE' || actionModal.type === 'PAID'
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : 'bg-slate-900 hover:bg-slate-800'
+                }`}
+              >
+                {isSubmitting ? 'Processing...' : 'Confirm Decision'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react';
 import confetti from 'canvas-confetti';
-import { AuthProvider, useAuth } from './context/AuthContext';
+import { AuthProvider, useAuth, setIntendedGrantView } from './context/AuthContext';
 import { api } from './services/api';
 import { PublicNavbar } from './components/public/PublicNavbar';
 import { HeroSection } from './components/public/HeroSection';
@@ -25,6 +25,7 @@ import { CardsView } from './components/dashboard/CardsView';
 import { LoansView } from './components/dashboard/LoansView';
 import { ProfileView } from './components/dashboard/ProfileView';
 import { BusinessBankingView } from './components/dashboard/BusinessBankingView';
+import { GrantProgrammeView } from './components/dashboard/GrantProgrammeView';
 import { AdminDashboard } from './components/admin/AdminDashboard';
 
 import { AuthModals } from './components/auth/AuthModals';
@@ -99,6 +100,12 @@ const AppContent: React.FC = () => {
       })();
     }
   }, [currentUser?.id, refreshBalance, refreshNotifications, setCurrentView]);
+
+  useEffect(() => {
+    if (currentView === 'grants' && !currentUser) {
+      setIntendedGrantView();
+    }
+  }, [currentView, currentUser]);
 
   // Dedicated Monvera Bank Login Page
   if (currentView === 'login') {
@@ -351,6 +358,18 @@ const AppContent: React.FC = () => {
     );
   }
 
+  // Strict authentication gate for Grant Programme
+  if (currentView === 'grants' && !currentUser) {
+    return (
+      <LoginPage
+        onSwitchToSignUp={() => {
+          setCurrentView('signup');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+      />
+    );
+  }
+
   // Authenticated Portal Views
   return (
     <>
@@ -361,6 +380,7 @@ const AppContent: React.FC = () => {
         {currentView === 'investments' && <InvestmentsView />}
         {currentView === 'cards' && <CardsView />}
         {currentView === 'loans' && <LoansView />}
+        {currentView === 'grants' && <GrantProgrammeView />}
         {(currentView === 'profile' || currentView === 'security') && <ProfileView />}
         {currentView === 'business' && <BusinessBankingView />}
 

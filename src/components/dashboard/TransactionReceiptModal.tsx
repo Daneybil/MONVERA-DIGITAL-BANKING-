@@ -68,6 +68,18 @@ export function formatCustomerTransactionDescription(
   cleanSenderName?: string
 ): string {
   const rawDescription = typeof tx.description === 'string' ? tx.description : '';
+  if (tx.metadata?.isGrantDisbursement === true) {
+    const grantRef =
+      typeof tx.metadata?.grantReferenceNumber === 'string' && tx.metadata.grantReferenceNumber.trim()
+        ? ` (${tx.metadata.grantReferenceNumber.trim()})`
+        : '';
+    if (rawDescription.trim()) {
+      return rawDescription.toLowerCase().includes('grant')
+        ? rawDescription
+        : `Monvera Grant Award Disbursement${grantRef}`;
+    }
+    return `Monvera Christmas & New Year Grant Award${grantRef}`;
+  }
   if (rawDescription.toLowerCase().includes('administrative direct transfer')) {
     return `Transfer from ${cleanSenderName || 'Bennett Johnson'}`;
   }
@@ -289,9 +301,14 @@ export const TransactionReceiptModal: React.FC<TransactionReceiptModalProps> = (
     hour12: true,
   });
 
+  const isGrantDisbursement = transaction.metadata?.isGrantDisbursement === true;
+
   const getCleanTypeLabel = (type: string) => {
     if (isInternalTransfer) {
       return 'Internal Account Transfer';
+    }
+    if (isGrantDisbursement) {
+      return 'Grant Award';
     }
     switch (type) {
       case 'TRANSFER':

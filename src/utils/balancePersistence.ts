@@ -126,9 +126,58 @@ export function isLegacyAccountOwnedByUser(params: {
 }
 
 /**
+ * Determine whether an authoritative accounts/{uid} document explicitly records
+ * that legacy account migration has completed (so a legitimate $0.00 balance
+ * must never fall back to any legacy accounts/{pan} document).
+ */
+export function hasExplicitLegacyMigrationCompleted(data: Record<string, any> | null | undefined): boolean {
+  if (!data || typeof data !== 'object') return false;
+  if (data.legacyReconciliationRequired === true) return false;
+  if (String(data.legacyMigrationStatus || '').toUpperCase() === 'CONFLICT_PENDING_RECONCILIATION') {
+    return false;
+  }
+  if (data.legacyMigrationCompleted === true) return true;
+  if (typeof data.migratedFromLegacyAccount === 'string' && sanitizeAccountNumber(data.migratedFromLegacyAccount).length > 0) {
+    return true;
+  }
+  if (
+    typeof data.legacyMigrationCompletedAt === 'string' &&
+    data.legacyMigrationCompletedAt.trim().length > 0 &&
+    String(data.legacyMigrationStatus || '').toUpperCase() === 'MIGRATED'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Determine whether a legacy accounts/{pan} document has already been retired/migrated
+ * to a UID account and must never be used as an active balance fallback again.
+ */
+export function isLegacyAccountRetired(data: Record<string, any> | null | undefined): boolean {
+  if (!data || typeof data !== 'object') return false;
+  if (String(data.status || '').trim().toUpperCase() === 'MIGRATED') return true;
+  if (data.legacyMigrationCompleted === true) return true;
+  if (typeof data.legacyMigratedToUid === 'string' && data.legacyMigratedToUid.trim().length > 0) return true;
+  if (typeof data.legacyBalanceZeroedAt === 'string' && data.legacyBalanceZeroedAt.trim().length > 0) return true;
+  return false;
+}
+
+/**
+ * Determine whether an account document is flagged for manual conflict reconciliation.
+ */
+export function hasLegacyMigrationConflict(data: Record<string, any> | null | undefined): boolean {
+  if (!data || typeof data !== 'object') return false;
+  return (
+    data.legacyReconciliationRequired === true ||
+    String(data.legacyMigrationStatus || '').trim().toUpperCase() === 'CONFLICT_PENDING_RECONCILIATION'
+  );
+}
+
+/**
  * Authoritative account-source selector shared by client reads, real-time listeners, and backend API.
- * Ensures an empty or zero-valued accounts/{uid} document NEVER overwrites a valid owned legacy
- * accounts/{permanentAccountNumber} balance.
+ * Ensures an empty or zero-valued unmigrated accounts/{uid} document never overwrites a valid owned legacy
+ * accounts/{permanentAccountNumber} balance, while completed migrations and retired legacy docs are strictly respected.
  */
 export function selectAuthoritativeAccountDocData(params: {
   uid: string;
@@ -148,9 +197,15 @@ export function selectAuthoritativeAccountDocData(params: {
     return { source: 'uid', data: uidUsableData };
   }
 
+  if (uidUsableData && hasExplicitLegacyMigrationCompleted(uidUsableData)) {
+    return { source: 'uid', data: uidUsableData };
+  }
+
   const cleanAcc = sanitizeAccountNumber(legacyAccNumber);
+  const legacyRetired = isLegacyAccountRetired(legacyData);
   const legacyOwned = Boolean(
-    cleanAcc &&
+    !legacyRetired &&
+      cleanAcc &&
       cleanAcc !== uid &&
       legacyExists &&
       legacyData &&
@@ -325,8 +380,11 @@ export function createAccountSnapshotCoordinator(params: {
 
   const evaluateAndEmit = () => {
     const uidHasPositive = hasAnyPositiveBalance(state.uidData);
+    const uidMigrationDone = Boolean(
+      state.uidExists && state.uidData && hasExplicitLegacyMigrationCompleted(state.uidData)
+    );
 
-    if (uidHasPositive && state.uidData) {
+    if ((uidHasPositive || uidMigrationDone) && state.uidData) {
       lastFallbackSignature = null;
       params.onUpdate(normalizeBalanceMetricsFromDoc(params.uid, state.uidData, cleanAcc || undefined));
       return;
@@ -433,7 +491,7 @@ export async function resolveClientAccountBalanceRead(params: {
   const uidExists = uidSnap.exists;
   const uidData = uidExists ? uidSnap.data : null;
 
-  if (uidExists && uidData && hasAnyPositiveBalance(uidData)) {
+  if (uidExists && uidData && (hasAnyPositiveBalance(uidData) || hasExplicitLegacyMigrationCompleted(uidData))) {
     return normalizeBalanceMetricsFromDoc(userId, uidData, sanitizeAccountNumber(userAccountNumber) || userAccountNumber);
   }
 

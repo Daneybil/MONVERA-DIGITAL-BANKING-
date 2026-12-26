@@ -1,0 +1,234 @@
+import { auth } from './firebase';
+import { getApiEndpoint, getAuthHeaders, getCustomerAuthHeaders } from './api';
+import type {
+  GrantApplicationCustomerView,
+  GrantApplicationAdminView,
+  GrantAdminSummaryCounts,
+  GrantFundingReserveSummary,
+  CreateGrantApplicationPayload,
+  AdminGrantReviewPayload,
+  AdminGrantPaymentStatusPayload,
+} from '../types/grant';
+
+async function fetchGrantWithAuthRetry(
+  endpoint: string,
+  buildHeaders: (forceRefresh?: boolean) => Promise<Record<string, string>>,
+  init?: Omit<RequestInit, 'headers'>
+): Promise<Response> {
+  const cleanEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  const targetUrl = getApiEndpoint(cleanEndpoint);
+
+  const runFetch = async (headers: Record<string, string>) => {
+    const requestHeaders: Record<string, string> = {
+      Accept: 'application/json',
+      ...headers,
+    };
+    try {
+      return await fetch(targetUrl, { ...init, headers: requestHeaders });
+    } catch (err) {
+      if (targetUrl !== cleanEndpoint) {
+        return await fetch(cleanEndpoint, { ...init, headers: requestHeaders });
+      }
+      throw err;
+    }
+  };
+
+  const headers = await buildHeaders(false);
+  const res = await runFetch(headers);
+
+  if (res.status === 401 && auth?.currentUser) {
+    try {
+      const refreshed = await buildHeaders(true);
+      if (refreshed['Authorization']) {
+        return await runFetch(refreshed);
+      }
+    } catch {}
+  }
+
+  return res;
+}
+
+export async function parseGrantJsonResponse<T>(res: Response, actionLabel: string): Promise<T> {
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+  const contentType = (res.headers?.get?.('content-type') || '').toLowerCase();
+
+  if (!trimmed) {
+    if (!res.ok) {
+      throw new Error(`Failed to ${actionLabel} (HTTP ${res.status}).`);
+    }
+    throw new Error(`Unable to ${actionLabel}: service returned an empty response (HTTP ${res.status}).`);
+  }
+
+  const looksLikeHtml =
+    contentType.includes('text/html') ||
+    /^<!doctype\s+html/i.test(trimmed) ||
+    /^<html[\s>]/i.test(trimmed);
+
+  if (looksLikeHtml) {
+    if (!res.ok) {
+      throw new Error(
+        `Unable to ${actionLabel}: service returned an HTML error page instead of JSON (HTTP ${res.status}).`
+      );
+    }
+    throw new Error(
+      `Unable to ${actionLabel}: service returned an HTML page instead of JSON (HTTP ${res.status}). The grant API endpoint may not be deployed or properly routed.`
+    );
+  }
+
+  let parsed: any = null;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new Error(
+      `Unable to ${actionLabel}: service returned an unexpected non-JSON response (HTTP ${res.status}).`
+    );
+  }
+
+  const isFailedEnvelope =
+    parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.success === false;
+  if (!res.ok || isFailedEnvelope) {
+    const serverMessage =
+      parsed !== null &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      typeof parsed.error === 'string' &&
+      parsed.error.trim()
+        ? parsed.error.trim()
+        : '';
+    throw new Error(serverMessage || `Failed to ${actionLabel} (HTTP ${res.status}).`);
+  }
+
+  return parsed as T;
+}
+
+export function normalizeMyGrantApplicationsResponse(
+  parsed: unknown,
+  status: number
+): {
+  success: boolean;
+  applications: GrantApplicationCustomerView[];
+} {
+  let applications: unknown;
+
+  if (Array.isArray(parsed)) {
+    applications = parsed;
+  } else if (parsed !== null && typeof parsed === 'object') {
+    const obj = parsed as Record<string, unknown>;
+    if (Array.isArray(obj.applications)) {
+      applications = obj.applications;
+    } else if (
+      obj.data !== null &&
+      typeof obj.data === 'object' &&
+      !Array.isArray(obj.data) &&
+      Array.isArray((obj.data as Record<string, unknown>).applications)
+    ) {
+      applications = (obj.data as Record<string, unknown>).applications;
+    } else if (Array.isArray(obj.data)) {
+      applications = obj.data;
+    }
+  }
+
+  if (
+    !Array.isArray(applications) ||
+    applications.some((item) => item === null || typeof item !== 'object' || Array.isArray(item))
+  ) {
+    throw new Error(
+      `Unable to load your grant applications: service returned an unexpected response format (HTTP ${status}).`
+    );
+  }
+
+  return {
+    success: true,
+    applications: applications as GrantApplicationCustomerView[],
+  };
+}
+
+export const grantApi = {
+  async submitGrantApplication(
+    payload: CreateGrantApplicationPayload
+  ): Promise<{ success: boolean; application: GrantApplicationCustomerView }> {
+    const res = await fetchGrantWithAuthRetry('/api/grants/apply', getCustomerAuthHeaders, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return parseGrantJsonResponse(res, 'submit grant application');
+  },
+
+  async getMyGrantApplications(): Promise<{
+    success: boolean;
+    applications: GrantApplicationCustomerView[];
+  }> {
+    const res = await fetchGrantWithAuthRetry('/api/grants/my-applications', getCustomerAuthHeaders, {
+      method: 'GET',
+    });
+    const parsed = await parseGrantJsonResponse<unknown>(res, 'load your grant applications');
+    return normalizeMyGrantApplicationsResponse(parsed, res.status);
+  },
+
+  async getMyGrantApplicationById(grantId: string): Promise<{
+    success: boolean;
+    application: GrantApplicationCustomerView;
+  }> {
+    const res = await fetchGrantWithAuthRetry(
+      `/api/grants/my-applications/${encodeURIComponent(grantId)}`,
+      getCustomerAuthHeaders,
+      { method: 'GET' }
+    );
+    return parseGrantJsonResponse(res, 'load grant application details');
+  },
+
+  async getAdminGrantApplications(): Promise<{
+    success: boolean;
+    applications: GrantApplicationAdminView[];
+    summary: GrantAdminSummaryCounts;
+    fundingReserve: GrantFundingReserveSummary;
+  }> {
+    const res = await fetchGrantWithAuthRetry('/api/admin/grants', getAuthHeaders, {
+      method: 'GET',
+    });
+    return parseGrantJsonResponse(res, 'load grant applications');
+  },
+
+  async reviewGrantApplicationAdmin(
+    grantId: string,
+    payload: AdminGrantReviewPayload
+  ): Promise<{
+    success: boolean;
+    application: GrantApplicationAdminView;
+    creditedNow: boolean;
+    isDuplicateCredit: boolean;
+    message: string;
+  }> {
+    const res = await fetchGrantWithAuthRetry(
+      `/api/admin/grants/${encodeURIComponent(grantId)}/review`,
+      getAuthHeaders,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+    return parseGrantJsonResponse(res, 'submit grant review decision');
+  },
+
+  async updateGrantPaymentStatusAdmin(
+    grantId: string,
+    payload: AdminGrantPaymentStatusPayload
+  ): Promise<{
+    success: boolean;
+    application: GrantApplicationAdminView;
+    creditedNow: boolean;
+    isDuplicateCredit: boolean;
+    message: string;
+  }> {
+    const res = await fetchGrantWithAuthRetry(
+      `/api/admin/grants/${encodeURIComponent(grantId)}/payment-status`,
+      getAuthHeaders,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+    return parseGrantJsonResponse(res, 'update grant payment status');
+  },
+};

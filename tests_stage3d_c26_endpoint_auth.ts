@@ -897,13 +897,20 @@ async function runTests() {
   // -------------------------------------------------------------------------
   {
     const apiSrc = fs.readFileSync('src/services/api.ts', 'utf8');
+    const balDetailedSection = apiSrc.slice(
+      apiSrc.indexOf('async getBalanceMetricsDetailed('),
+      apiSrc.indexOf('async getBalanceMetrics(')
+    );
     const balSection = apiSrc.slice(
       apiSrc.indexOf('async getBalanceMetrics('),
       apiSrc.indexOf('async lookupRecipient(')
     );
     assert(
-      balSection.includes('getAuthHeaders()') && balSection.includes('headers'),
-      'api.getBalanceMetrics must attach getAuthHeaders() to /api/accounts/balance request'
+      balSection.includes('this.getBalanceMetricsDetailed(') &&
+        balDetailedSection.includes('options?.getAuthHeadersFn || getAuthHeaders') &&
+        balDetailedSection.includes('fetchWithFreshAuthRetry(') &&
+        balDetailedSection.includes('/api/accounts/balance?userId='),
+      'api.getBalanceMetrics must delegate to getBalanceMetricsDetailed with getAuthHeaders on /api/accounts/balance'
     );
 
     const revSection = apiSrc.slice(

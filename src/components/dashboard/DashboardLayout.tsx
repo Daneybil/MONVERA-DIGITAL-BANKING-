@@ -34,6 +34,7 @@ import {
   CheckCircle2,
   Banknote,
   Globe,
+  Award,
 } from 'lucide-react';
 
 interface DashboardLayoutProps {
@@ -110,6 +111,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children }) =>
     { id: 'cards', label: 'Card', sublabel: 'Monvera Visa Infinite & virtual cards', icon: CreditCard, actionType: 'view', badge: 'Visa' },
     { id: 'loans', label: 'Loans & Credit', sublabel: '$1k to $1M liquidity facility', icon: Banknote, actionType: 'view', badge: '$1M Max' },
     { id: 'investments', label: 'Investment', sublabel: '4.5% fixed daily interest term plans', icon: TrendingUp, actionType: 'view', badge: '4.5% Daily' },
+    { id: 'grants', label: 'Grant Programme', sublabel: 'Christmas & New Year $1k–$100k grants', icon: Award, actionType: 'view', badge: 'Grants' },
     { id: 'business', label: 'Business Banking', sublabel: 'Company accounts, staff payroll & invoices', icon: Building2, actionType: 'view', badge: 'Company' },
   ];
 
@@ -189,7 +191,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children }) =>
           <div className="space-y-1.5">
             <div className="px-3 py-1 text-[10px] uppercase font-mono font-black text-slate-400 tracking-wider flex items-center justify-between">
               <span>Core Banking</span>
-              <span className="text-[9px] font-mono text-emerald-400">7</span>
+              <span className="text-[9px] font-mono text-emerald-400">{coreBankingItems.length}</span>
             </div>
             {coreBankingItems.map((item) => {
               const Icon = item.icon;
@@ -223,7 +225,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children }) =>
           <div className="space-y-1.5 pt-2 border-t border-slate-800/80">
             <div className="px-3 py-1 text-[10px] uppercase font-mono font-black text-slate-400 tracking-wider flex items-center justify-between">
               <span>Wealth & Business</span>
-              <span className="text-[9px] font-mono text-cyan-400">3</span>
+              <span className="text-[9px] font-mono text-cyan-400">{wealthItems.length}</span>
             </div>
             {wealthItems.map((item) => {
               const Icon = item.icon;
@@ -710,7 +712,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children }) =>
                       <span className="w-2 h-2 rounded-full bg-cyan-400" />
                       Wealth Management & Business
                     </span>
-                    <span className="text-cyan-400">3 Modules</span>
+                    <span className="text-cyan-400">{wealthItems.length} Modules</span>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">

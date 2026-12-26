@@ -65,7 +65,15 @@ export const AdminTransactionsView: React.FC<AdminTransactionsViewProps> = ({
       (tx.senderAccountNumber && tx.senderAccountNumber.includes(term)) ||
       (tx.recipientAccountNumber && tx.recipientAccountNumber.includes(term));
 
-    const matchesType = typeFilter === 'ALL' || tx.type === typeFilter;
+    const isGrant = tx.metadata?.isGrantDisbursement === true;
+    const matchesType =
+      typeFilter === 'ALL'
+        ? true
+        : typeFilter === 'GRANT_DISBURSEMENT'
+        ? isGrant
+        : typeFilter === 'DEPOSIT'
+        ? tx.type === 'DEPOSIT' && !isGrant
+        : tx.type === typeFilter;
     const matchesStatus = statusFilter === 'ALL' || tx.status === statusFilter;
 
     // Date filtering
@@ -100,7 +108,7 @@ export const AdminTransactionsView: React.FC<AdminTransactionsViewProps> = ({
     const rows = filteredTransactions.map((t) => [
       t.referenceNumber,
       new Date(t.createdAt).toISOString(),
-      t.type,
+      t.metadata?.isGrantDisbursement === true ? 'GRANT_DISBURSEMENT' : t.type,
       t.amount,
       t.currency || 'USD',
       t.status,
@@ -161,6 +169,7 @@ export const AdminTransactionsView: React.FC<AdminTransactionsViewProps> = ({
           >
             <option value="ALL">All Types</option>
             <option value="DEPOSIT">Deposits</option>
+            <option value="GRANT_DISBURSEMENT">Grant Disbursements</option>
             <option value="WITHDRAWAL">Withdrawals</option>
             <option value="CHECK_WITHDRAWAL">Issued Check Withdrawals</option>
             <option value="TRANSFER">Transfers</option>
@@ -245,7 +254,9 @@ export const AdminTransactionsView: React.FC<AdminTransactionsViewProps> = ({
                 </tr>
               ) : (
                 filteredTransactions.map((tx) => {
-                  const isDeposit = tx.type === 'DEPOSIT' || tx.type === 'ADMIN_DEVELOPMENT_FUNDING';
+                  const isGrant = tx.metadata?.isGrantDisbursement === true;
+                  const isDeposit = !isGrant && (tx.type === 'DEPOSIT' || tx.type === 'ADMIN_DEVELOPMENT_FUNDING');
+                  const isCreditInflow = isGrant || isDeposit;
                   const isWithdrawal = tx.type === 'WITHDRAWAL' || tx.type === 'CHECK_WITHDRAWAL';
                   const isTransfer = tx.type === 'TRANSFER';
 
@@ -277,7 +288,9 @@ export const AdminTransactionsView: React.FC<AdminTransactionsViewProps> = ({
                       <td className="p-4">
                         <span
                           className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold border ${
-                            isDeposit
+                            isGrant
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : isDeposit
                               ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                               : isWithdrawal
                               ? 'bg-slate-100 text-slate-700 border-slate-200'
@@ -286,7 +299,7 @@ export const AdminTransactionsView: React.FC<AdminTransactionsViewProps> = ({
                               : 'bg-blue-50 text-blue-700 border-blue-200'
                           }`}
                         >
-                          {tx.type.replace(/_/g, ' ')}
+                          {isGrant ? 'GRANT DISBURSEMENT' : tx.type.replace(/_/g, ' ')}
                         </span>
                       </td>
 
@@ -305,10 +318,10 @@ export const AdminTransactionsView: React.FC<AdminTransactionsViewProps> = ({
                       {/* Amount */}
                       <td
                         className={`p-4 text-right font-mono font-bold whitespace-nowrap text-sm ${
-                          isDeposit ? 'text-emerald-600' : 'text-slate-900'
+                          isCreditInflow ? 'text-emerald-600' : 'text-slate-900'
                         }`}
                       >
-                        {isDeposit ? '+' : '-'}${tx.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                        {isCreditInflow ? '+' : '-'}${tx.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}
                       </td>
 
                       {/* Status Badge */}

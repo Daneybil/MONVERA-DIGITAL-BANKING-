@@ -2459,7 +2459,7 @@ export class ServerNotificationDispatcher {
       type?: NotificationCategory;
       severity?: 'info' | 'success' | 'warning' | 'error' | 'support';
       referenceId?: string;
-      actionView?: 'overview' | 'transactions' | 'accounts' | 'transfers' | 'investments' | 'loans' | 'cards' | 'profile';
+      actionView?: 'overview' | 'transactions' | 'accounts' | 'transfers' | 'investments' | 'loans' | 'cards' | 'profile' | 'grants';
       actionModal?: 'withdraw' | 'deposit' | 'send' | 'invest' | 'receive';
       actionSection?: string;
       actionRecordId?: string;

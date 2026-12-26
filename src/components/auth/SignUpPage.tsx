@@ -1,5 +1,5 @@
 import React, { useState, useRef } from 'react';
-import { useAuth } from '../../context/AuthContext';
+import { useAuth, peekIntendedGrantView, consumeIntendedGrantView } from '../../context/AuthContext';
 import { MonveraLogo } from '../common/MonveraLogo';
 import { CountrySelector } from '../common/CountrySelector';
 import { CountryOption } from '../../data/countries';
@@ -147,6 +147,7 @@ export const SignUpPage: React.FC<SignUpPageProps> = ({
     const firstName = parts[0] || 'Valued';
     const lastName = parts.slice(1).join(' ') || 'Customer';
 
+    const shouldOpenGrants = peekIntendedGrantView();
     const res = await registerUser({
       fullName: fullName.trim(),
       firstName,
@@ -169,7 +170,8 @@ export const SignUpPage: React.FC<SignUpPageProps> = ({
       setSuccessMessage('Account created successfully.');
       setTimeout(() => {
         if (onClose) onClose();
-        setCurrentView('dashboard');
+        const targetView = shouldOpenGrants || consumeIntendedGrantView() ? 'grants' : 'dashboard';
+        setCurrentView(targetView);
       }, 700);
     }
   };

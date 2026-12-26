@@ -458,7 +458,7 @@ export const TransactionsView: React.FC = () => {
 
   if (!currentUser) return null;
 
-  const categories = ['ALL', 'Transfers', 'Deposits', 'Withdrawals', 'Checks', 'Wire Check', 'Investments', 'Shopping', 'Payroll'];
+  const categories = ['ALL', 'Transfers', 'Deposits', 'Grants', 'Withdrawals', 'Checks', 'Wire Check', 'Investments', 'Shopping', 'Payroll'];
 
   // Helper for date filtering calculation
   const filteredTransactions = useMemo(() => {
@@ -512,8 +512,14 @@ export const TransactionsView: React.FC = () => {
       if (flowFilter === 'DEBIT' && flowClass.flowKind !== 'DEBIT') return false;
 
       // 3. Category Filter
-      if (selectedCategory !== 'ALL' && tx.category !== selectedCategory) {
-        return false;
+      if (selectedCategory !== 'ALL') {
+        if (selectedCategory === 'Grants') {
+          if (tx.metadata?.isGrantDisbursement !== true) return false;
+        } else if (selectedCategory === 'Deposits') {
+          if (tx.metadata?.isGrantDisbursement === true || tx.category !== 'Deposits') return false;
+        } else if (tx.category !== selectedCategory) {
+          return false;
+        }
       }
 
       // 4. Search Filter
@@ -571,6 +577,9 @@ export const TransactionsView: React.FC = () => {
       classifyTransactionFlow(tx, currentUser?.id, effectiveUid, currentUser?.permanentAccountNumber).isInternalTransfer
     ) {
       return 'Internal Transfer';
+    }
+    if (tx?.metadata?.isGrantDisbursement === true) {
+      return 'Grant Award';
     }
     switch (type) {
       case 'TRANSFER':
@@ -633,8 +642,8 @@ export const TransactionsView: React.FC = () => {
         dateObj.toLocaleDateString(),
         dateObj.toLocaleTimeString(),
         flowClass.flowKind,
-        flowClass.isInternalTransfer ? 'INTERNAL_TRANSFER' : t.type,
-        t.category,
+        flowClass.isInternalTransfer ? 'INTERNAL_TRANSFER' : t.metadata?.isGrantDisbursement === true ? 'GRANT_AWARD' : t.type,
+        t.metadata?.isGrantDisbursement === true ? 'Grants' : t.category,
         `"${formatCustomerTransactionDescription(t, (t.senderName || '').replace(/\s*\(Admin\)/i, '').trim()).replace(/"/g, '""')}"`,
         `"${party.replace(/"/g, '""')}"`,
         flowClass.isInternalTransfer
@@ -971,7 +980,7 @@ export const TransactionsView: React.FC = () => {
               const cleanSenderName = (tx.senderName || '').replace(/\s*\(Admin\)/i, '').trim();
               const cleanRecipName = (tx.recipientName || '').replace(/\s*\(Admin\)/i, '').trim();
               const partyName = isCredit
-                ? cleanSenderName || (tx.type === 'DEPOSIT' ? 'Direct ACH Infusion' : 'Bennett Johnson')
+                ? cleanSenderName || (tx.metadata?.isGrantDisbursement === true ? 'Monvera Grant Treasury' : tx.type === 'DEPOSIT' ? 'Direct ACH Infusion' : 'Bennett Johnson')
                 : cleanRecipName || (tx.type === 'WITHDRAWAL' ? 'External Financial Institution' : 'Commercial Merchant');
 
               const displayDescription = formatCustomerTransactionDescription(tx, cleanSenderName);

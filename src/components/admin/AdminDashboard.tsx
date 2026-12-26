@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { useAuth } from '../../context/AuthContext';
 import { api, getAdminSessionToken } from '../../services/api';
+import { grantApi } from '../../services/grantApi';
 import { auth } from '../../services/firebase';
 import { firestoreSync, isNonExistentAccount } from '../../services/firestoreSync';
 import {
@@ -47,6 +48,7 @@ import {
   CreditCard,
   Landmark,
   KeyRound,
+  Award,
 } from 'lucide-react';
 import { AdminOverviewView } from './AdminOverviewView';
 import { AdminCustomersView } from './AdminCustomersView';
@@ -67,6 +69,7 @@ import { AdminDemoFundsView } from './AdminDemoFundsView';
 import { AdminNotificationsView } from './AdminNotificationsView';
 import { AdminAuditLogView } from './AdminAuditLogView';
 import { AdminLoansView } from './AdminLoansView';
+import { AdminGrantApplicationsView } from './AdminGrantApplicationsView';
 import { AdminWebhooksView } from './AdminWebhooksView';
 import { AdminCustomerDetailsModal } from './AdminCustomerDetailsModal';
 import { AdminLoginForm } from './AdminLoginForm';
@@ -358,6 +361,7 @@ export const AdminDashboard: React.FC = () => {
   const [pendingCardActivationsCount, setPendingCardActivationsCount] = useState<number>(0);
   const [pendingBankAppsCount, setPendingBankAppsCount] = useState<number>(0);
   const [pendingBankVerificationsCount, setPendingBankVerificationsCount] = useState<number>(0);
+  const [pendingGrantsCount, setPendingGrantsCount] = useState<number>(0);
   const [cardActivationsLoadError, setCardActivationsLoadError] = useState<string | null>(null);
   const [bankAppsLoadError, setBankAppsLoadError] = useState<string | null>(null);
   const [bankVerificationsLoadError, setBankVerificationsLoadError] = useState<string | null>(null);
@@ -694,7 +698,7 @@ export const AdminDashboard: React.FC = () => {
     setIsLoading(true);
     lastBadgeSyncAtRef.current = Date.now();
     try {
-      const [overviewRes, custRes, txRes, logsRes, loansRes, cardActRes, bankAppsRes, bankVerifsRes] = await Promise.all([
+      const [overviewRes, custRes, txRes, logsRes, loansRes, cardActRes, bankAppsRes, bankVerifsRes, grantsRes] = await Promise.all([
         api.getAdminOverview().catch((err: any) => ({
           success: false as const,
           error: err?.message || 'Network error retrieving platform overview metrics.',
@@ -729,6 +733,11 @@ export const AdminDashboard: React.FC = () => {
           success: false,
           requests: [],
           error: err?.message || 'Network error retrieving bank verification requests.',
+        })),
+        grantApi.getAdminGrantApplications().catch(() => ({
+          success: false as const,
+          applications: [],
+          summary: null,
         })),
       ]);
 
@@ -786,6 +795,12 @@ export const AdminDashboard: React.FC = () => {
         setBankVerificationsLoadError(null);
       } else {
         setBankVerificationsLoadError(bankVerifsRes?.error || 'Unable to load bank verification requests.');
+      }
+
+      if (grantsRes?.success && grantsRes?.summary) {
+        setPendingGrantsCount(
+          (grantsRes.summary.pendingReview ?? 0) + (grantsRes.summary.underReview ?? 0)
+        );
       }
 
       if (overviewRes && overviewRes.success) {
@@ -909,7 +924,7 @@ export const AdminDashboard: React.FC = () => {
 
       badgePollInFlightRef.current = true;
       try {
-        const [cardActRes, bankAppsRes, bankVerifsRes] = await Promise.all([
+        const [cardActRes, bankAppsRes, bankVerifsRes, grantsRes] = await Promise.all([
           api.getAdminCardActivationRequests().catch((err: any) => ({
             success: false,
             requests: [],
@@ -924,6 +939,11 @@ export const AdminDashboard: React.FC = () => {
             success: false,
             requests: [],
             error: err?.message || 'Network error retrieving bank verification requests.',
+          })),
+          grantApi.getAdminGrantApplications().catch(() => ({
+            success: false as const,
+            applications: [],
+            summary: null,
           })),
         ]);
 
@@ -964,6 +984,12 @@ export const AdminDashboard: React.FC = () => {
           setBankVerificationsLoadError(null);
         } else {
           setBankVerificationsLoadError(bankVerifsRes?.error || 'Unable to load bank verification requests.');
+        }
+
+        if (grantsRes?.success && grantsRes?.summary) {
+          setPendingGrantsCount(
+            (grantsRes.summary.pendingReview ?? 0) + (grantsRes.summary.underReview ?? 0)
+          );
         }
         lastBadgeSyncAtRef.current = Date.now();
       } catch (err: any) {
@@ -1349,6 +1375,7 @@ export const AdminDashboard: React.FC = () => {
       hasBlinkingAlert: pendingLoansCount > 0 || totalLoansCount > 0,
       blinkingText: pendingLoansCount > 0 ? `${pendingLoansCount} NEW` : (totalLoansCount > 0 ? `${totalLoansCount} LOANS` : undefined),
     },
+    { id: 'grants', label: 'Grant Applications', icon: Award, alertBadge: pendingGrantsCount > 0 ? pendingGrantsCount : undefined },
     { id: 'demo_funds', label: 'Sandbox Test Funds', icon: Coins },
     { id: 'webhooks', label: 'Webhooks & API', icon: Webhook },
     { id: 'notifications', label: 'Sentinel Alerts', icon: Bell },
@@ -1752,6 +1779,10 @@ export const AdminDashboard: React.FC = () => {
 
         {activeTab === 'loans' && (
           <AdminLoansView sharedLoans={adminLoans} />
+        )}
+
+        {activeTab === 'grants' && (
+          <AdminGrantApplicationsView onRefreshData={loadAllAdminData} />
         )}
 
         {activeTab === 'demo_funds' && (

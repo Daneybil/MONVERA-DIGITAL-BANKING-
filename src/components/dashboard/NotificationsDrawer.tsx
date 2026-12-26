@@ -167,7 +167,7 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({ isOpen
 
   const resolveNavigationTarget = (n: NotificationItem): {
     label: string;
-    actionView?: 'dashboard' | 'transactions' | 'investments' | 'loans' | 'cards' | 'profile';
+    actionView?: 'dashboard' | 'transactions' | 'investments' | 'loans' | 'cards' | 'profile' | 'grants';
     actionModal?: 'deposit' | 'send' | 'receive' | 'withdraw' | 'invest';
     actionSection?: string;
     actionRecordId?: string;
@@ -193,6 +193,9 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({ isOpen
       return { label, actionModal: 'withdraw', actionSection, actionRecordId, referenceNumber };
     }
 
+    if (actionView === 'grants') {
+      return { label: 'View Grant Application', actionView: 'grants', actionSection, actionRecordId, referenceNumber };
+    }
     if (actionView === 'transactions' || (n.type === 'TRANSACTION' && !actionModal)) {
       return { label: 'View in Transactions', actionView: 'transactions', actionSection, actionRecordId, referenceNumber };
     }

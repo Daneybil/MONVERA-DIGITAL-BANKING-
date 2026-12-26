@@ -662,10 +662,10 @@ async function runKycFinalAcceptanceTestSuite() {
       'Invariant required: fallbackProfile must not be persisted to Firestore'
     );
 
-    // Invariant check: In hydrateUserSession, if Firestore profile exists, it is single source of truth
+    // Invariant check: In refreshProfile / hydration, if Firestore profile exists, it is single source of truth
     assert.ok(
-      authContextContent.includes('Firestore is the single source of truth for customer profile & KYC status'),
-      'Invariant required: Firestore must remain authoritative in hydrateUserSession'
+      authContextContent.includes('Authoritative Firestore document read (Firestore is the single source of truth)'),
+      'Invariant required: Firestore must remain authoritative in AuthContext profile reads'
     );
 
     // Invariant check: verified status preservation across backendSync

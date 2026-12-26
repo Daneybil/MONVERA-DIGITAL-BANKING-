@@ -117,6 +117,40 @@ export function createProvisioningRecoveryTracker(): ProvisioningRecoveryTracker
   };
 }
 
+const INTENDED_VIEW_STORAGE_KEY = 'monvera_intended_view';
+
+export function setIntendedGrantView(): void {
+  try {
+    sessionStorage.setItem(INTENDED_VIEW_STORAGE_KEY, 'grants');
+  } catch {}
+}
+
+export function peekIntendedGrantView(): boolean {
+  try {
+    return sessionStorage.getItem(INTENDED_VIEW_STORAGE_KEY) === 'grants';
+  } catch {
+    return false;
+  }
+}
+
+export function consumeIntendedGrantView(): boolean {
+  try {
+    if (sessionStorage.getItem(INTENDED_VIEW_STORAGE_KEY) === 'grants') {
+      sessionStorage.removeItem(INTENDED_VIEW_STORAGE_KEY);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function clearIntendedGrantView(): void {
+  try {
+    sessionStorage.removeItem(INTENDED_VIEW_STORAGE_KEY);
+  } catch {}
+}
+
 export interface AccountProvisioningRecoveryOutcome {
   attempted: boolean;
   recovered: boolean;
@@ -403,6 +437,7 @@ export type AppView =
   | 'investments'
   | 'cards'
   | 'loans'
+  | 'grants'
   | 'security'
   | 'profile'
   | 'business'
@@ -1878,6 +1913,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   : null);
 
               if (pendingNav && resolvedRole !== 'admin' && resolvedRole !== 'super_admin') {
+                clearIntendedGrantView();
                 savePendingNotificationNavTarget(pendingNav);
                 pendingUrlDeepLinkRef.current = null;
                 setActiveModal(null);
@@ -1886,6 +1922,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 if (typeof window !== 'undefined') {
                   window.dispatchEvent(new CustomEvent('monvera_notification_navigate', { detail: pendingNav }));
                 }
+              } else if (resolvedRole !== 'admin' && resolvedRole !== 'super_admin' && consumeIntendedGrantView()) {
+                setActiveModal(null);
+                setCurrentView('grants');
               }
             }
 
@@ -2116,6 +2155,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } else {
         const pendingNav = pendingUrlDeepLinkRef.current || readPendingNotificationNavTarget();
         if (pendingNav) {
+          clearIntendedGrantView();
           savePendingNotificationNavTarget(pendingNav);
           pendingUrlDeepLinkRef.current = null;
           setCurrentView(pendingNav.actionView);
@@ -2125,7 +2165,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             window.dispatchEvent(new CustomEvent('monvera_notification_navigate', { detail: pendingNav }));
           }
         } else {
-          setCurrentView('dashboard');
+          const targetView: AppView = consumeIntendedGrantView() ? 'grants' : 'dashboard';
+          setCurrentView(targetView);
           setActiveModal(null);
         }
       }
@@ -2702,6 +2743,7 @@ const unenrollTotpMfa = async (): Promise<{
     }
     clearAdminSessionToken();
     clearPendingNotificationNavTarget();
+    clearIntendedGrantView();
     pendingUrlDeepLinkRef.current = null;
     balanceOwnerUidRef.current = null;
     setForegroundPushNotifications([]);
@@ -2914,7 +2956,8 @@ const unenrollTotpMfa = async (): Promise<{
         })
         .catch(() => {});
 
-      setCurrentView('dashboard');
+      const targetView: AppView = consumeIntendedGrantView() ? 'grants' : 'dashboard';
+      setCurrentView(targetView);
       setActiveModal(null);
       return { success: true };
     } catch (err: any) {

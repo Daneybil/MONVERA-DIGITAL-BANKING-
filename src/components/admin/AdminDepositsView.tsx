@@ -27,7 +27,9 @@ export const AdminDepositsView: React.FC<AdminDepositsViewProps> = ({
   const [methodFilter, setMethodFilter] = useState<string>('ALL');
 
   const deposits = transactions.filter(
-    (t) => t.type === 'DEPOSIT' || t.category === 'Deposits' || t.type === 'ADMIN_DEVELOPMENT_FUNDING'
+    (t) =>
+      t.metadata?.isGrantDisbursement !== true &&
+      (t.type === 'DEPOSIT' || t.category === 'Deposits' || t.type === 'ADMIN_DEVELOPMENT_FUNDING')
   );
 
   const totalDepositVolume = deposits.reduce(
