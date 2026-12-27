@@ -27,6 +27,9 @@ import {
   type GrantApplicationCustomerView,
   type GrantApplicationAdminView,
   type GrantFundingReserveSummary,
+  type GrantReserveLedgerEntry,
+  type GrantReserveLedgerAction,
+  type AdminGrantReserveProvisionPayload,
   type GrantAdminSummaryCounts,
   type CreateGrantApplicationPayload,
   type AdminGrantReviewPayload,
@@ -37,6 +40,7 @@ import type { BankAccount, BalanceMetrics, Transaction } from '../src/types';
 export const GRANT_COLLECTION = 'grant_applications';
 export const GRANT_ACTIVE_LOCKS_COLLECTION = 'grant_active_locks';
 export const GRANT_RESERVES_COLLECTION = 'grant_funding_reserves';
+export const GRANT_RESERVE_LEDGER_COLLECTION = 'grant_reserve_ledger';
 export const GRANT_LEDGER_COLLECTION = 'grant_ledger_entries';
 export const ADMIN_AUDIT_LOGS_COLLECTION = 'admin_audit_logs';
 export const DEFAULT_GRANT_RESERVE_ID = 'christmas_new_year_2026';
@@ -252,11 +256,138 @@ function reportOutboxPreparationIssues(
   );
 }
 
+export function formatGrantNotificationAmount(amount: number, currency: string = 'USD'): string {
+  const safeCurrency = (typeof currency === 'string' && currency.trim() ? currency.trim().toUpperCase() : 'USD');
+  const formattedNumber = amount.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  if (safeCurrency === 'USD') return `$${formattedNumber} USD`;
+  if (safeCurrency === 'NGN') return `₦${formattedNumber} NGN`;
+  if (safeCurrency === 'EUR') return `€${formattedNumber} EUR`;
+  if (safeCurrency === 'GBP') return `£${formattedNumber} GBP`;
+  return `${formattedNumber} ${safeCurrency}`;
+}
+
+export function resolveGrantNotificationRecipientName(
+  fullLegalName?: string | null,
+  fallbackName?: string | null
+): string {
+  const sanitize = (val?: string | null): string => {
+    if (typeof val !== 'string') return '';
+    return val.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  };
+  return sanitize(fullLegalName) || sanitize(fallbackName);
+}
+
+export function buildGrantReceivedMessage(params: {
+  recipientName?: string | null;
+  referenceNumber: string;
+  requestedAmount: number;
+  currency?: string;
+}): string {
+  const name = resolveGrantNotificationRecipientName(params.recipientName);
+  const greeting = name ? `Hello ${name},` : 'Hello,';
+  const amountText = formatGrantNotificationAmount(params.requestedAmount, params.currency || 'USD');
+  return `${greeting} your MONVERA grant application (${params.referenceNumber}) requesting ${amountText} has been received and is currently pending review. Our team will notify you once an update is available. Thank you for choosing MONVERA.`;
+}
+
+export function buildGrantApprovedMessage(params: {
+  recipientName?: string | null;
+  referenceNumber: string;
+  approvedAmount: number;
+  requestedAmount?: number | null;
+  currency?: string;
+}): string {
+  const name = resolveGrantNotificationRecipientName(params.recipientName);
+  const greeting = name ? `Congratulations, ${name}!` : 'Congratulations!';
+  const currency = params.currency || 'USD';
+  const approvedText = formatGrantNotificationAmount(params.approvedAmount, currency);
+  const reducedNotice =
+    typeof params.requestedAmount === 'number' &&
+    Number.isFinite(params.requestedAmount) &&
+    params.approvedAmount < params.requestedAmount
+      ? ` Your approved amount (${approvedText}) is lower than your requested amount (${formatGrantNotificationAmount(
+          params.requestedAmount,
+          currency
+        )}).`
+      : '';
+  return `${greeting} Your MONVERA grant application (${params.referenceNumber}) has been approved for ${approvedText}.${reducedNotice} You will receive another notification once disbursement is completed. Thank you for choosing MONVERA.`;
+}
+
+export function buildGrantDisbursedMessage(params: {
+  recipientName?: string | null;
+  referenceNumber: string;
+  amount: number;
+  requestedAmount?: number | null;
+  paymentReference?: string | null;
+  destinationLabel?: string | null;
+  currency?: string;
+}): string {
+  const name = resolveGrantNotificationRecipientName(params.recipientName);
+  const greeting = name ? `Hello ${name},` : 'Hello,';
+  const currency = params.currency || 'USD';
+  const amountText = formatGrantNotificationAmount(params.amount, currency);
+  const destination =
+    typeof params.destinationLabel === 'string' && params.destinationLabel.trim()
+      ? params.destinationLabel.trim()
+      : 'your MONVERA Checking Account';
+  const reducedNotice =
+    typeof params.requestedAmount === 'number' &&
+    Number.isFinite(params.requestedAmount) &&
+    params.amount < params.requestedAmount
+      ? ` Approved amount is lower than your requested ${formatGrantNotificationAmount(
+          params.requestedAmount,
+          currency
+        )}.`
+      : '';
+  const refSuffix =
+    typeof params.paymentReference === 'string' && params.paymentReference.trim()
+      ? ` Payment Ref: ${params.paymentReference.trim()}.`
+      : '';
+  return `${greeting} your MONVERA grant disbursement (${params.referenceNumber}) of ${amountText} has been successfully completed and credited to ${destination}.${reducedNotice}${refSuffix} Thank you for choosing MONVERA.`;
+}
+
+function hasValidRequiredGrantNotificationFields(input: PersistNotificationInput): { ok: boolean; reason?: string } {
+  if (typeof input.id !== 'string' || !input.id.trim()) {
+    return { ok: false, reason: 'missing notification id' };
+  }
+  if (typeof input.userId !== 'string' || !input.userId.trim()) {
+    return { ok: false, reason: 'missing recipient userId' };
+  }
+  const eventType = typeof input.metadata?.eventType === 'string' ? input.metadata.eventType : '';
+  if (eventType.startsWith('GRANT_')) {
+    const refId =
+      typeof input.referenceId === 'string' && input.referenceId.trim()
+        ? input.referenceId.trim()
+        : typeof input.metadata?.referenceNumber === 'string'
+        ? input.metadata.referenceNumber.trim()
+        : '';
+    if (!refId) {
+      return { ok: false, reason: `missing reference identifier for ${eventType}` };
+    }
+    if (eventType === 'GRANT_APPROVED' || eventType === 'GRANT_DISBURSEMENT') {
+      const amount = Number(input.metadata?.amount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return { ok: false, reason: `invalid amount for ${eventType}` };
+      }
+    }
+  }
+  return { ok: true };
+}
+
 async function dispatchGrantLifecycleNotification(
   input: PersistNotificationInput,
   deps?: GrantServiceDeps,
   context: string = 'GrantLifecycle'
 ): Promise<{ persistedToFirestore: boolean; error?: string }> {
+  const fieldCheck = hasValidRequiredGrantNotificationFields(input);
+  if (!fieldCheck.ok) {
+    console.warn(
+      `[grantService][${context}] Skipped notification due to missing/invalid required fields: ${fieldCheck.reason}`
+    );
+    return { persistedToFirestore: false, error: 'MISSING_REQUIRED_NOTIFICATION_FIELDS' };
+  }
   if (deps?.persistNotificationDetailed) {
     try {
       const res = await deps.persistNotificationDetailed(input);
@@ -426,9 +557,16 @@ export function toCustomerGrantView(record: StoredGrantApplicationRecord): Grant
   };
 }
 
-export function toAdminGrantView(record: StoredGrantApplicationRecord): GrantApplicationAdminView {
+export function toAdminGrantView(
+  record: StoredGrantApplicationRecord,
+  applicantUsername?: string | null
+): GrantApplicationAdminView {
   return {
     ...toCustomerGrantView(record),
+    applicantUsername:
+      typeof applicantUsername === 'string' && applicantUsername.trim()
+        ? applicantUsername.trim().replace(/^@/, '')
+        : null,
     reviewNotes: record.reviewNotes ?? null,
     reviewedByUid: record.reviewedByUid ?? null,
     reviewedByEmail: record.reviewedByEmail ?? null,
@@ -699,6 +837,25 @@ export async function createGrantApplication(
     const permanentAccountNumber =
       sanitizeAccountNumber(userData.permanentAccountNumber || userData.accountNumber) || '1000000000';
 
+    const fallbackUserName = resolveGrantNotificationRecipientName(
+      typeof userData.kycFullName === 'string' ? userData.kycFullName : null,
+      typeof userData.fullName === 'string'
+        ? userData.fullName
+        : `${typeof userData.firstName === 'string' ? userData.firstName : ''} ${
+            typeof userData.lastName === 'string' ? userData.lastName : ''
+          }`.trim()
+    );
+    const submittedRecipientName = resolveGrantNotificationRecipientName(
+      validated.fullLegalName,
+      fallbackUserName
+    );
+    const submittedMessage = buildGrantReceivedMessage({
+      recipientName: submittedRecipientName,
+      referenceNumber,
+      requestedAmount: validated.requestedAmount,
+      currency: 'USD',
+    });
+
     let submittedOutboxBatch: Awaited<ReturnType<typeof prepareNotificationOutboxBatch>> = {
       readyItems: [],
       invalidItems: [],
@@ -715,16 +872,14 @@ export async function createGrantApplication(
           category: 'SYSTEM',
           nowIso,
           payload: {
-            title: 'Grant Application Submitted — Monvera',
-            body: `Your Monvera Grant application (${referenceNumber}) for $${validated.requestedAmount.toLocaleString('en-US', {
-              minimumFractionDigits: 2,
-            })} USD has been received and is pending review.`,
+            title: 'Grant Application Received — Monvera',
+            body: submittedMessage,
             description: `Monvera Grant Application Submitted (${referenceNumber})`,
             direction: 'INFO',
             actionUrl: '/dashboard?view=grants',
             amount: validated.requestedAmount,
             currency: 'USD',
-            recipientName: validated.fullLegalName,
+            recipientName: submittedRecipientName || undefined,
             accountMasked: formatSafeOutboxAccountLabel(permanentAccountNumber, 'Checking'),
           },
         },
@@ -822,10 +977,13 @@ export async function createGrantApplication(
     {
       id: `notif_grant_submitted_${createdRecord.id}`,
       userId: createdRecord.userId,
-      title: 'Grant Application Submitted',
-      message: `Your Monvera Christmas & New Year Grant application (${createdRecord.referenceNumber}) requesting $${createdRecord.requestedAmount.toLocaleString('en-US', {
-        minimumFractionDigits: 2,
-      })} USD has been received and is now pending review.`,
+      title: 'Grant Application Received',
+      message: buildGrantReceivedMessage({
+        recipientName: createdRecord.fullLegalName,
+        referenceNumber: createdRecord.referenceNumber,
+        requestedAmount: createdRecord.requestedAmount,
+        currency: createdRecord.currency,
+      }),
       type: 'SYSTEM',
       severity: 'info',
       createdAt: nowIso,
@@ -838,7 +996,7 @@ export async function createGrantApplication(
         customerName: createdRecord.fullLegalName,
         accountNumberMasked: maskAccountNumber(createdRecord.permanentAccountNumber),
         amount: createdRecord.requestedAmount,
-        currency: 'USD',
+        currency: createdRecord.currency,
         status: 'PENDING_REVIEW',
         referenceNumber: createdRecord.referenceNumber,
         date: nowIso,
@@ -894,25 +1052,87 @@ export async function getCustomerGrantApplicationById(
   return toCustomerGrantView(record);
 }
 
-export async function getGrantFundingReserveSummary(
-  deps?: GrantServiceDeps
-): Promise<GrantFundingReserveSummary> {
-  const fs = getFirestoreInstance(deps);
-  const snap = await fs.collection(GRANT_RESERVES_COLLECTION).doc(DEFAULT_GRANT_RESERVE_ID).get();
-  if (!snap.exists) {
+const FUNDING_REFERENCE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9\-_/.:]{2,99}$/;
+
+function normalizeFundingReference(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  if (!value || value.length < 3 || value.length > 100 || !FUNDING_REFERENCE_PATTERN.test(value)) {
+    throw makeGrantError(
+      'A valid unique treasury or settlement funding reference (3 to 100 characters, letters/numbers/-_/.:) is required.',
+      400,
+      'INVALID_FUNDING_REFERENCE'
+    );
+  }
+  return value;
+}
+
+function buildReserveDepositLedgerDocId(normalizedRef: string): string {
+  const hash = crypto.createHash('sha256').update(normalizedRef).digest('hex').slice(0, 32);
+  return `grl_dep_${hash}`;
+}
+
+function writeReserveAuditLogInTransaction(
+  transaction: FirebaseFirestore.Transaction,
+  fs: Firestore,
+  params: {
+    auditDocId: string;
+    action: GrantReserveLedgerAction;
+    adminUid: string;
+    adminEmail?: string | null;
+    amount: number;
+    fundingSource: string | null;
+    fundingReference: string | null;
+    notes: string;
+    timestamp: string;
+  }
+): void {
+  const auditRef = fs.collection(ADMIN_AUDIT_LOGS_COLLECTION).doc(params.auditDocId);
+  transaction.set(auditRef, {
+    id: params.auditDocId,
+    category: 'GRANT_FUNDING_RESERVE',
+    programmeId: MONVERA_GRANT_PROGRAMME_CONFIG.programmeId,
+    reserveId: DEFAULT_GRANT_RESERVE_ID,
+    action: params.action,
+    actorUid: params.adminUid,
+    actorEmail: params.adminEmail || null,
+    actorRole: 'admin',
+    adminId: params.adminUid,
+    adminName: params.adminEmail || params.adminUid,
+    amount: params.amount,
+    fundingSource: params.fundingSource,
+    fundingReference: params.fundingReference,
+    reason: params.notes || params.action,
+    details: params.notes || null,
+    result: 'SUCCESS',
+    timestamp: params.timestamp,
+  });
+}
+
+function formatReserveSummary(reserveId: string, data: Record<string, unknown> | null): GrantFundingReserveSummary {
+  if (!data) {
     return {
-      reserveId: DEFAULT_GRANT_RESERVE_ID,
+      reserveId,
       fundingAuthorized: false,
       verifiedFundingSource: null,
       availableBalance: 0,
       currency: 'USD',
       updatedAt: null,
+      latestFundingReference: null,
+      authorizedByUid: null,
+      authorizedByEmail: null,
+      authorizedAt: null,
+      revokedByUid: null,
+      revokedByEmail: null,
+      revokedAt: null,
+      totalDeposited: 0,
+      totalDisbursed: 0,
     };
   }
-  const data = snap.data() || {};
   const balance = Number(data.availableBalance ?? 0);
+  const totalDeposited = Number(data.totalDeposited ?? 0);
+  const totalDisbursed = Number(data.totalDisbursed ?? 0);
   return {
-    reserveId: snap.id,
+    reserveId,
     fundingAuthorized: Boolean(data.fundingAuthorized === true),
     verifiedFundingSource:
       typeof data.verifiedFundingSource === 'string' && data.verifiedFundingSource.trim()
@@ -921,6 +1141,397 @@ export async function getGrantFundingReserveSummary(
     availableBalance: Number.isFinite(balance) && balance > 0 ? roundUsd(balance) : 0,
     currency: 'USD',
     updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : null,
+    latestFundingReference:
+      typeof data.latestFundingReference === 'string' && data.latestFundingReference.trim()
+        ? data.latestFundingReference.trim()
+        : null,
+    authorizedByUid: typeof data.authorizedByUid === 'string' ? data.authorizedByUid : null,
+    authorizedByEmail: typeof data.authorizedByEmail === 'string' ? data.authorizedByEmail : null,
+    authorizedAt: typeof data.authorizedAt === 'string' ? data.authorizedAt : null,
+    revokedByUid: typeof data.revokedByUid === 'string' ? data.revokedByUid : null,
+    revokedByEmail: typeof data.revokedByEmail === 'string' ? data.revokedByEmail : null,
+    revokedAt: typeof data.revokedAt === 'string' ? data.revokedAt : null,
+    totalDeposited: Number.isFinite(totalDeposited) && totalDeposited > 0 ? roundUsd(totalDeposited) : 0,
+    totalDisbursed: Number.isFinite(totalDisbursed) && totalDisbursed > 0 ? roundUsd(totalDisbursed) : 0,
+  };
+}
+
+export async function getGrantFundingReserveSummary(
+  deps?: GrantServiceDeps
+): Promise<GrantFundingReserveSummary> {
+  const fs = getFirestoreInstance(deps);
+  const snap = await fs.collection(GRANT_RESERVES_COLLECTION).doc(DEFAULT_GRANT_RESERVE_ID).get();
+  if (!snap.exists) {
+    return formatReserveSummary(DEFAULT_GRANT_RESERVE_ID, null);
+  }
+  return formatReserveSummary(snap.id, (snap.data() || {}) as Record<string, unknown>);
+}
+
+export async function getGrantFundingReserveLedger(
+  deps?: GrantServiceDeps,
+  maxEntries: number = 50
+): Promise<GrantReserveLedgerEntry[]> {
+  const fs = getFirestoreInstance(deps);
+  const snap = await fs.collection(GRANT_RESERVE_LEDGER_COLLECTION).get();
+  const entries: GrantReserveLedgerEntry[] = snap.docs
+    .map((d) => {
+      const data = (d.data() || {}) as Record<string, unknown>;
+      return {
+        id: d.id,
+        reserveId: typeof data.reserveId === 'string' ? data.reserveId : DEFAULT_GRANT_RESERVE_ID,
+        action: (typeof data.action === 'string' ? data.action : 'RESERVE_DEPOSIT') as GrantReserveLedgerAction,
+        amount: Number.isFinite(Number(data.amount)) ? roundUsd(Number(data.amount)) : 0,
+        balanceAfter: Number.isFinite(Number(data.balanceAfter)) ? roundUsd(Number(data.balanceAfter)) : 0,
+        currency: 'USD' as const,
+        fundingSource: typeof data.fundingSource === 'string' && data.fundingSource.trim() ? data.fundingSource.trim() : null,
+        fundingReference: typeof data.fundingReference === 'string' && data.fundingReference.trim() ? data.fundingReference.trim() : null,
+        fundingAuthorized: Boolean(data.fundingAuthorized === true),
+        actorUid: typeof data.actorUid === 'string' ? data.actorUid : '',
+        actorEmail: typeof data.actorEmail === 'string' ? data.actorEmail : null,
+        notes: typeof data.notes === 'string' ? data.notes : null,
+        timestamp: typeof data.timestamp === 'string' ? data.timestamp : '',
+      };
+    })
+    .filter((entry) => entry.reserveId === DEFAULT_GRANT_RESERVE_ID)
+    .sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
+
+  return entries.slice(0, Math.max(1, Math.min(200, maxEntries)));
+}
+
+export async function provisionGrantFundingReserve(
+  params: {
+    adminUid: string;
+    adminEmail?: string;
+    payload: AdminGrantReserveProvisionPayload;
+  },
+  deps?: GrantServiceDeps
+): Promise<{
+  fundingReserve: GrantFundingReserveSummary;
+  ledgerEntry: GrantReserveLedgerEntry;
+  message: string;
+}> {
+  const { adminUid, adminEmail = '', payload } = params;
+  if (!adminUid || !adminUid.trim()) {
+    throw makeGrantError('Verified administrator identity is required.', 403, 'FORBIDDEN');
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw makeGrantError('Funding reserve action payload is required.', 400, 'INVALID_PAYLOAD');
+  }
+
+  const mode = String(payload.mode || '').trim().toUpperCase();
+  if (mode !== 'DEPOSIT' && mode !== 'AUTHORIZE' && mode !== 'REVOKE') {
+    throw makeGrantError('Reserve action mode must be DEPOSIT, AUTHORIZE, or REVOKE.', 400, 'INVALID_RESERVE_MODE');
+  }
+
+  const notes = typeof payload.notes === 'string' ? payload.notes.trim().slice(0, 1000) : '';
+  const rawSource = typeof payload.verifiedFundingSource === 'string' ? payload.verifiedFundingSource.trim() : '';
+
+  if (mode === 'DEPOSIT') {
+    const parsedAmount = Number(payload.amount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 100000000) {
+      throw makeGrantError(
+        'Deposit amount must be a valid USD amount greater than $0.00 and not exceeding $100,000,000.00.',
+        400,
+        'INVALID_RESERVE_AMOUNT'
+      );
+    }
+    const depositAmount = roundUsd(parsedAmount);
+    if (depositAmount <= 0) {
+      throw makeGrantError('Deposit amount must be at least $0.01 USD.', 400, 'INVALID_RESERVE_AMOUNT');
+    }
+    if (rawSource.length < 3 || rawSource.length > 160) {
+      throw makeGrantError(
+        'A genuine verified funding source description (3 to 160 characters) is required.',
+        400,
+        'FUNDING_SOURCE_REQUIRED'
+      );
+    }
+    const normalizedRef = normalizeFundingReference(payload.fundingReference);
+    if (payload.authorizeUsage === true && payload.confirmExplicitAuthorization !== true) {
+      throw makeGrantError(
+        'Explicit authorization confirmation is required before enabling grant reserve disbursements.',
+        400,
+        'EXPLICIT_AUTHORIZATION_REQUIRED'
+      );
+    }
+
+    const fs = getFirestoreInstance(deps);
+    const nowIso = (deps?.now ? deps.now() : new Date()).toISOString();
+    const reserveRef = fs.collection(GRANT_RESERVES_COLLECTION).doc(DEFAULT_GRANT_RESERVE_ID);
+    const ledgerDocId = buildReserveDepositLedgerDocId(normalizedRef);
+    const ledgerRef = fs.collection(GRANT_RESERVE_LEDGER_COLLECTION).doc(ledgerDocId);
+
+    const txResult = await fs.runTransaction(async (transaction) => {
+      const [reserveSnap, ledgerSnap] = await Promise.all([
+        transaction.get(reserveRef),
+        transaction.get(ledgerRef),
+      ]);
+
+      if (ledgerSnap.exists) {
+        throw makeGrantError(
+          `Funding reference "${normalizedRef}" has already been recorded. Duplicate reserve deposits are blocked.`,
+          409,
+          'DUPLICATE_FUNDING_REFERENCE'
+        );
+      }
+
+      const existingData = reserveSnap.exists ? ((reserveSnap.data() || {}) as Record<string, unknown>) : null;
+      const prevAvailable = Number(existingData?.availableBalance ?? 0);
+      const safePrevAvailable = Number.isFinite(prevAvailable) && prevAvailable > 0 ? prevAvailable : 0;
+      const prevTotalDeposited = Number(existingData?.totalDeposited ?? 0);
+      const safePrevDeposited = Number.isFinite(prevTotalDeposited) && prevTotalDeposited > 0 ? prevTotalDeposited : 0;
+
+      const newBalance = roundUsd(safePrevAvailable + depositAmount);
+      const newTotalDeposited = roundUsd(safePrevDeposited + depositAmount);
+      const grantAuthorizationNow = payload.authorizeUsage === true && payload.confirmExplicitAuthorization === true;
+      const finalAuthorized = grantAuthorizationNow ? true : Boolean(existingData?.fundingAuthorized === true);
+
+      const reservePatch: Record<string, unknown> = {
+        reserveId: DEFAULT_GRANT_RESERVE_ID,
+        programmeId: MONVERA_GRANT_PROGRAMME_CONFIG.programmeId,
+        availableBalance: newBalance,
+        totalDeposited: newTotalDeposited,
+        totalDisbursed: Number.isFinite(Number(existingData?.totalDisbursed ?? 0))
+          ? roundUsd(Math.max(0, Number(existingData?.totalDisbursed ?? 0)))
+          : 0,
+        currency: 'USD',
+        verifiedFundingSource: rawSource,
+        latestFundingReference: normalizedRef,
+        fundingAuthorized: finalAuthorized,
+        lastDepositedByUid: adminUid,
+        lastDepositedByEmail: adminEmail || null,
+        lastDepositedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      if (grantAuthorizationNow) {
+        reservePatch.authorizedByUid = adminUid;
+        reservePatch.authorizedByEmail = adminEmail || null;
+        reservePatch.authorizedAt = nowIso;
+      }
+
+      const ledgerEntry: GrantReserveLedgerEntry = {
+        id: ledgerDocId,
+        reserveId: DEFAULT_GRANT_RESERVE_ID,
+        action: 'RESERVE_DEPOSIT',
+        amount: depositAmount,
+        balanceAfter: newBalance,
+        currency: 'USD',
+        fundingSource: rawSource,
+        fundingReference: normalizedRef,
+        fundingAuthorized: finalAuthorized,
+        actorUid: adminUid,
+        actorEmail: adminEmail || null,
+        notes:
+          notes ||
+          `Verified reserve deposit of $${depositAmount.toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+          })} USD (${normalizedRef})${grantAuthorizationNow ? ' with explicit disbursement authorization.' : '.'}`,
+        timestamp: nowIso,
+      };
+
+      transaction.set(reserveRef, reservePatch, { merge: true });
+      transaction.set(ledgerRef, ledgerEntry);
+      writeReserveAuditLogInTransaction(transaction, fs, {
+        auditDocId: `aud_${ledgerDocId}`,
+        action: 'RESERVE_DEPOSIT',
+        adminUid,
+        adminEmail,
+        amount: depositAmount,
+        fundingSource: rawSource,
+        fundingReference: normalizedRef,
+        notes: ledgerEntry.notes || '',
+        timestamp: nowIso,
+      });
+
+      const mergedReserve = { ...(existingData || {}), ...reservePatch };
+      return {
+        fundingReserve: formatReserveSummary(DEFAULT_GRANT_RESERVE_ID, mergedReserve),
+        ledgerEntry,
+      };
+    });
+
+    return {
+      ...txResult,
+      message: `Recorded verified reserve deposit of $${depositAmount.toLocaleString('en-US', {
+        minimumFractionDigits: 2,
+      })} USD (Ref: ${normalizedRef}). Current balance: $${txResult.fundingReserve.availableBalance.toLocaleString('en-US', {
+        minimumFractionDigits: 2,
+      })}.${txResult.fundingReserve.fundingAuthorized ? ' Reserve is authorized for disbursement.' : ' Reserve awaits explicit authorization before disbursement.'}`,
+    };
+  }
+
+  if (mode === 'AUTHORIZE') {
+    if (payload.confirmExplicitAuthorization !== true) {
+      throw makeGrantError(
+        'Explicit confirmation is required to authorize grant reserve disbursements.',
+        400,
+        'EXPLICIT_AUTHORIZATION_REQUIRED'
+      );
+    }
+
+    const fs = getFirestoreInstance(deps);
+    const nowIso = (deps?.now ? deps.now() : new Date()).toISOString();
+    const reserveRef = fs.collection(GRANT_RESERVES_COLLECTION).doc(DEFAULT_GRANT_RESERVE_ID);
+    const ledgerDocId = `grl_auth_${crypto.randomUUID()}`;
+    const ledgerRef = fs.collection(GRANT_RESERVE_LEDGER_COLLECTION).doc(ledgerDocId);
+
+    const txResult = await fs.runTransaction(async (transaction) => {
+      const reserveSnap = await transaction.get(reserveRef);
+      if (!reserveSnap.exists) {
+        throw makeGrantError(
+          'Cannot authorize: no verified grant funding reserve deposit has been recorded yet.',
+          409,
+          'RESERVE_EMPTY_OR_MISSING'
+        );
+      }
+
+      const existingData = (reserveSnap.data() || {}) as Record<string, unknown>;
+      const available = Number(existingData.availableBalance ?? 0);
+      if (!Number.isFinite(available) || available <= 0) {
+        throw makeGrantError(
+          'Cannot authorize an empty grant funding reserve ($0.00 available). Record a verified deposit first.',
+          409,
+          'RESERVE_EMPTY_OR_MISSING'
+        );
+      }
+
+      const effectiveSource =
+        rawSource.length >= 3
+          ? rawSource
+          : typeof existingData.verifiedFundingSource === 'string'
+            ? existingData.verifiedFundingSource.trim()
+            : '';
+      if (effectiveSource.length < 3 || effectiveSource.length > 160) {
+        throw makeGrantError(
+          'A genuine verified funding source description (3 to 160 characters) is required to authorize the reserve.',
+          400,
+          'FUNDING_SOURCE_REQUIRED'
+        );
+      }
+
+      const reservePatch: Record<string, unknown> = {
+        fundingAuthorized: true,
+        verifiedFundingSource: effectiveSource,
+        authorizedByUid: adminUid,
+        authorizedByEmail: adminEmail || null,
+        authorizedAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const ledgerEntry: GrantReserveLedgerEntry = {
+        id: ledgerDocId,
+        reserveId: DEFAULT_GRANT_RESERVE_ID,
+        action: 'RESERVE_AUTHORIZED',
+        amount: 0,
+        balanceAfter: roundUsd(available),
+        currency: 'USD',
+        fundingSource: effectiveSource,
+        fundingReference:
+          typeof existingData.latestFundingReference === 'string' ? existingData.latestFundingReference : null,
+        fundingAuthorized: true,
+        actorUid: adminUid,
+        actorEmail: adminEmail || null,
+        notes: notes || `Reserve usage explicitly authorized for "${effectiveSource}".`,
+        timestamp: nowIso,
+      };
+
+      transaction.set(reserveRef, reservePatch, { merge: true });
+      transaction.set(ledgerRef, ledgerEntry);
+      writeReserveAuditLogInTransaction(transaction, fs, {
+        auditDocId: `aud_${ledgerDocId}`,
+        action: 'RESERVE_AUTHORIZED',
+        adminUid,
+        adminEmail,
+        amount: roundUsd(available),
+        fundingSource: effectiveSource,
+        fundingReference: ledgerEntry.fundingReference,
+        notes: ledgerEntry.notes || '',
+        timestamp: nowIso,
+      });
+
+      return {
+        fundingReserve: formatReserveSummary(DEFAULT_GRANT_RESERVE_ID, { ...existingData, ...reservePatch }),
+        ledgerEntry,
+      };
+    });
+
+    return {
+      ...txResult,
+      message: `Grant funding reserve authorized for disbursement ($${txResult.fundingReserve.availableBalance.toLocaleString('en-US', {
+        minimumFractionDigits: 2,
+      })} USD available from ${txResult.fundingReserve.verifiedFundingSource}).`,
+    };
+  }
+
+  // REVOKE mode
+  const fs = getFirestoreInstance(deps);
+  const nowIso = (deps?.now ? deps.now() : new Date()).toISOString();
+  const reserveRef = fs.collection(GRANT_RESERVES_COLLECTION).doc(DEFAULT_GRANT_RESERVE_ID);
+  const ledgerDocId = `grl_rev_${crypto.randomUUID()}`;
+  const ledgerRef = fs.collection(GRANT_RESERVE_LEDGER_COLLECTION).doc(ledgerDocId);
+
+  const txResult = await fs.runTransaction(async (transaction) => {
+    const reserveSnap = await transaction.get(reserveRef);
+    if (!reserveSnap.exists) {
+      throw makeGrantError('No grant funding reserve record exists to revoke.', 404, 'RESERVE_NOT_FOUND');
+    }
+
+    const existingData = (reserveSnap.data() || {}) as Record<string, unknown>;
+    const available = Number(existingData.availableBalance ?? 0);
+    const safeBalance = Number.isFinite(available) && available > 0 ? roundUsd(available) : 0;
+    const sourceName =
+      typeof existingData.verifiedFundingSource === 'string' && existingData.verifiedFundingSource.trim()
+        ? existingData.verifiedFundingSource.trim()
+        : null;
+
+    const reservePatch: Record<string, unknown> = {
+      fundingAuthorized: false,
+      revokedByUid: adminUid,
+      revokedByEmail: adminEmail || null,
+      revokedAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const ledgerEntry: GrantReserveLedgerEntry = {
+      id: ledgerDocId,
+      reserveId: DEFAULT_GRANT_RESERVE_ID,
+      action: 'RESERVE_REVOKED',
+      amount: 0,
+      balanceAfter: safeBalance,
+      currency: 'USD',
+      fundingSource: sourceName,
+      fundingReference:
+        typeof existingData.latestFundingReference === 'string' ? existingData.latestFundingReference : null,
+      fundingAuthorized: false,
+      actorUid: adminUid,
+      actorEmail: adminEmail || null,
+      notes: notes || 'Grant funding reserve disbursement authorization revoked.',
+      timestamp: nowIso,
+    };
+
+    transaction.set(reserveRef, reservePatch, { merge: true });
+    transaction.set(ledgerRef, ledgerEntry);
+    writeReserveAuditLogInTransaction(transaction, fs, {
+      auditDocId: `aud_${ledgerDocId}`,
+      action: 'RESERVE_REVOKED',
+      adminUid,
+      adminEmail,
+      amount: safeBalance,
+      fundingSource: sourceName,
+      fundingReference: ledgerEntry.fundingReference,
+      notes: ledgerEntry.notes || '',
+      timestamp: nowIso,
+    });
+
+    return {
+      fundingReserve: formatReserveSummary(DEFAULT_GRANT_RESERVE_ID, { ...existingData, ...reservePatch }),
+      ledgerEntry,
+    };
+  });
+
+  return {
+    ...txResult,
+    message: 'Grant funding reserve authorization revoked. Automatic disbursements are paused until re-authorized.',
   };
 }
 
@@ -930,21 +1541,51 @@ export async function listAdminGrantApplications(
   applications: GrantApplicationAdminView[];
   summary: GrantAdminSummaryCounts;
   fundingReserve: GrantFundingReserveSummary;
+  reserveHistory: GrantReserveLedgerEntry[];
 }> {
   const fs = getFirestoreInstance(deps);
-  const [snap, fundingReserve] = await Promise.all([
+  const [snap, fundingReserve, reserveHistory] = await Promise.all([
     fs.collection(GRANT_COLLECTION).get(),
     getGrantFundingReserveSummary(deps),
+    getGrantFundingReserveLedger(deps),
   ]);
 
-  const applications = snap.docs
-    .map((d) => toAdminGrantView({ ...(d.data() as StoredGrantApplicationRecord), id: d.id }))
+  const rawRecords = snap.docs.map((d) => ({
+    ...(d.data() as StoredGrantApplicationRecord),
+    id: d.id,
+  }));
+
+  // Resolve applicant usernames strictly from authoritative users/{uid} docs (never invent usernames)
+  const uniqueUserIds = Array.from(
+    new Set(rawRecords.map((r) => r.userId).filter((uid): uid is string => typeof uid === 'string' && uid.trim() !== ''))
+  );
+  const usernameMap = new Map<string, string | null>();
+  await Promise.all(
+    uniqueUserIds.map(async (uid) => {
+      try {
+        const userSnap = await fs.collection('users').doc(uid).get();
+        if (!userSnap.exists) {
+          usernameMap.set(uid, null);
+          return;
+        }
+        const userData = (userSnap.data() || {}) as Record<string, unknown>;
+        const rawUsername = typeof userData.username === 'string' ? userData.username.trim().replace(/^@/, '') : '';
+        usernameMap.set(uid, rawUsername || null);
+      } catch {
+        usernameMap.set(uid, null);
+      }
+    })
+  );
+
+  const applications = rawRecords
+    .map((record) => toAdminGrantView(record, usernameMap.get(record.userId) ?? null))
     .sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
 
   return {
     applications,
     summary: computeAdminSummaryCounts(applications),
     fundingReserve,
+    reserveHistory,
   };
 }
 
@@ -1392,14 +2033,13 @@ export async function reviewGrantApplication(
 
     // If funding source is NOT verified/authorized/sufficient, record APPROVED safely without creating money
     if (!fundingCheck.ok) {
-      const reducedNotice =
-        finalApprovedAmount < existing.requestedAmount
-          ? ` The final approved amount ($${finalApprovedAmount.toLocaleString('en-US', {
-              minimumFractionDigits: 2,
-            })} USD) is lower than your requested amount ($${existing.requestedAmount.toLocaleString('en-US', {
-              minimumFractionDigits: 2,
-            })} USD).`
-          : '';
+      const approvedBody = buildGrantApprovedMessage({
+        recipientName: existing.fullLegalName,
+        referenceNumber: existing.referenceNumber,
+        approvedAmount: finalApprovedAmount,
+        requestedAmount: existing.requestedAmount,
+        currency: existing.currency || 'USD',
+      });
       let approvedOutboxBatch: Awaited<ReturnType<typeof prepareNotificationOutboxBatch>> = {
         readyItems: [],
         invalidItems: [],
@@ -1417,14 +2057,12 @@ export async function reviewGrantApplication(
             nowIso,
             payload: {
               title: 'Grant Application Approved — Monvera',
-              body: `Your Monvera Grant application (${existing.referenceNumber}) has been approved for $${finalApprovedAmount.toLocaleString('en-US', {
-                minimumFractionDigits: 2,
-              })} USD.${reducedNotice} Disbursement is pending verified funding authorization.`,
+              body: approvedBody,
               description: `Monvera Grant Approved (${existing.referenceNumber})`,
               direction: 'INFO',
               actionUrl: '/dashboard?view=grants',
               amount: finalApprovedAmount,
-              currency: 'USD',
+              currency: existing.currency || 'USD',
               recipientName: existing.fullLegalName,
               accountMasked: formatSafeOutboxAccountLabel(resolvedPan, 'Checking'),
             },
@@ -1658,14 +2296,20 @@ export async function reviewGrantApplication(
           nowIso,
           payload: {
             title: 'Grant Approved & Credited — Monvera',
-            body: `Your Monvera Grant (${existing.referenceNumber}) of $${finalApprovedAmount.toLocaleString('en-US', {
-              minimumFractionDigits: 2,
-            })} USD has been credited to ${formatSafeOutboxAccountLabel(resolvedPan, 'Checking')}.`,
+            body: buildGrantDisbursedMessage({
+              recipientName: existing.fullLegalName,
+              referenceNumber: existing.referenceNumber,
+              amount: finalApprovedAmount,
+              requestedAmount: existing.requestedAmount,
+              paymentReference,
+              destinationLabel: formatSafeOutboxAccountLabel(resolvedPan, 'Checking'),
+              currency: existing.currency || 'USD',
+            }),
             description: `Monvera Grant Disbursement (${existing.referenceNumber})`,
             direction: 'CREDIT',
             actionUrl: '/dashboard?view=transactions',
             amount: finalApprovedAmount,
-            currency: 'USD',
+            currency: existing.currency || 'USD',
             senderName: 'Monvera Grant Treasury',
             recipientName: existing.fullLegalName,
             accountMasked: formatSafeOutboxAccountLabel(resolvedPan, 'Checking'),
@@ -1749,6 +2393,22 @@ export async function reviewGrantApplication(
       },
       { merge: true }
     );
+    const reserveDisbRef = fs.collection(GRANT_RESERVE_LEDGER_COLLECTION).doc(`grl_disb_${existing.id}`);
+    transaction.set(reserveDisbRef, {
+      id: `grl_disb_${existing.id}`,
+      reserveId: DEFAULT_GRANT_RESERVE_ID,
+      action: 'RESERVE_DISBURSEMENT',
+      amount: roundUsd(-finalApprovedAmount),
+      balanceAfter: newReserveBalance,
+      currency: 'USD',
+      fundingSource: fundingCheck.sourceName,
+      fundingReference: paymentReference,
+      fundingAuthorized: true,
+      actorUid: adminUid,
+      actorEmail: adminEmail || null,
+      notes: `Grant disbursement for ${existing.referenceNumber} (Tx: ${deterministicTxId}).`,
+      timestamp: nowIso,
+    });
 
     transaction.set(
       accRef,
@@ -1928,22 +2588,18 @@ export async function reviewGrantApplication(
         'GrantRejected'
       );
     } else if (nc.event === 'APPROVED_HELD') {
-      const reducedNotice =
-        nc.amount < nc.requestedAmount
-          ? ` Your approved amount ($${nc.amount.toLocaleString('en-US', {
-              minimumFractionDigits: 2,
-            })} USD) is lower than your requested amount ($${nc.requestedAmount.toLocaleString('en-US', {
-              minimumFractionDigits: 2,
-            })} USD).`
-          : '';
       await dispatchGrantLifecycleNotification(
         {
           id: `notif_grant_approved_${nc.txId}`,
           userId: nc.userId,
           title: 'Grant Application Approved',
-          message: `Your Monvera Christmas & New Year Grant (${nc.referenceNumber}) has been approved for $${nc.amount.toLocaleString('en-US', {
-            minimumFractionDigits: 2,
-          })} USD.${reducedNotice} Disbursement is pending verified funding authorization and payment settlement.`,
+          message: buildGrantApprovedMessage({
+            recipientName: nc.recipientName,
+            referenceNumber: nc.referenceNumber,
+            approvedAmount: nc.amount,
+            requestedAmount: nc.requestedAmount,
+            currency: 'USD',
+          }),
           type: 'SYSTEM',
           severity: 'success',
           createdAt: nowIso,
@@ -1966,20 +2622,20 @@ export async function reviewGrantApplication(
         'GrantApproved'
       );
     } else if (nc.event === 'PAID' && txOutcome.creditedNow && nc.paymentReference) {
-      const reducedPaidNotice =
-        nc.amount < nc.requestedAmount
-          ? ` Approved amount is lower than your requested $${nc.requestedAmount.toLocaleString('en-US', {
-              minimumFractionDigits: 2,
-            })} USD.`
-          : '';
       await dispatchGrantLifecycleNotification(
         {
           id: `notif_grant_${nc.txId}`,
           userId: nc.userId,
           title: 'Grant Approved & Credited',
-          message: `Your Monvera Christmas & New Year Grant (${nc.referenceNumber}) for $${nc.amount.toLocaleString('en-US', {
-            minimumFractionDigits: 2,
-          })} USD has been credited to your Checking Account.${reducedPaidNotice} Payment Ref: ${nc.paymentReference}.`,
+          message: buildGrantDisbursedMessage({
+            recipientName: nc.recipientName,
+            referenceNumber: nc.referenceNumber,
+            amount: nc.amount,
+            requestedAmount: nc.requestedAmount,
+            paymentReference: nc.paymentReference,
+            destinationLabel: 'your MONVERA Checking Account',
+            currency: 'USD',
+          }),
           type: 'TRANSACTION',
           severity: 'success',
           createdAt: nowIso,
@@ -2058,6 +2714,7 @@ export async function updateGrantPaymentStatus(
     txId: string;
     userId: string;
     amount: number;
+    requestedAmount?: number;
     referenceNumber: string;
     paymentReference?: string;
     recipientName: string;
@@ -2415,14 +3072,20 @@ export async function updateGrantPaymentStatus(
           nowIso,
           payload: {
             title: 'Grant Disbursed — Monvera',
-            body: `Your Monvera Grant (${existing.referenceNumber}) of $${approvedAmount.toLocaleString('en-US', {
-              minimumFractionDigits: 2,
-            })} USD has been credited to ${formatSafeOutboxAccountLabel(resolvedPan, 'Checking')}.`,
+            body: buildGrantDisbursedMessage({
+              recipientName: existing.fullLegalName,
+              referenceNumber: existing.referenceNumber,
+              amount: approvedAmount,
+              requestedAmount: existing.requestedAmount,
+              paymentReference,
+              destinationLabel: formatSafeOutboxAccountLabel(resolvedPan, 'Checking'),
+              currency: existing.currency || 'USD',
+            }),
             description: `Monvera Grant Disbursement (${existing.referenceNumber})`,
             direction: 'CREDIT',
             actionUrl: '/dashboard?view=transactions',
             amount: approvedAmount,
-            currency: 'USD',
+            currency: existing.currency || 'USD',
             senderName: 'Monvera Grant Treasury',
             recipientName: existing.fullLegalName,
             accountMasked: formatSafeOutboxAccountLabel(resolvedPan, 'Checking'),
@@ -2486,6 +3149,22 @@ export async function updateGrantPaymentStatus(
       },
       { merge: true }
     );
+    const reserveDisbRef = fs.collection(GRANT_RESERVE_LEDGER_COLLECTION).doc(`grl_disb_${existing.id}`);
+    transaction.set(reserveDisbRef, {
+      id: `grl_disb_${existing.id}`,
+      reserveId: DEFAULT_GRANT_RESERVE_ID,
+      action: 'RESERVE_DISBURSEMENT',
+      amount: roundUsd(-approvedAmount),
+      balanceAfter: newReserveBalance,
+      currency: 'USD',
+      fundingSource: fundingCheck.sourceName,
+      fundingReference: paymentReference,
+      fundingAuthorized: true,
+      actorUid: adminUid,
+      actorEmail: adminEmail || null,
+      notes: `Grant disbursement for ${existing.referenceNumber} (Tx: ${deterministicTxId}).`,
+      timestamp: nowIso,
+    });
 
     transaction.set(
       accRef,
@@ -2570,6 +3249,7 @@ export async function updateGrantPaymentStatus(
       txId: deterministicTxId,
       userId: existing.userId,
       amount: approvedAmount,
+      requestedAmount: existing.requestedAmount,
       referenceNumber: existing.referenceNumber,
       paymentReference,
       recipientName: existing.fullLegalName,
@@ -2598,6 +3278,7 @@ export async function updateGrantPaymentStatus(
       txId: string;
       userId: string;
       amount: number;
+      requestedAmount?: number;
       referenceNumber: string;
       paymentReference?: string;
       recipientName: string;
@@ -2643,9 +3324,15 @@ export async function updateGrantPaymentStatus(
           id: `notif_grant_${pc.txId}`,
           userId: pc.userId,
           title: 'Grant Disbursed to Checking Account',
-          message: `Your Monvera Grant (${pc.referenceNumber}) for $${pc.amount.toLocaleString('en-US', {
-            minimumFractionDigits: 2,
-          })} USD has been credited. Payment Ref: ${pc.paymentReference}.`,
+          message: buildGrantDisbursedMessage({
+            recipientName: pc.recipientName,
+            referenceNumber: pc.referenceNumber,
+            amount: pc.amount,
+            requestedAmount: pc.requestedAmount,
+            paymentReference: pc.paymentReference,
+            destinationLabel: 'your MONVERA Checking Account',
+            currency: 'USD',
+          }),
           type: 'TRANSACTION',
           severity: 'success',
           createdAt: nowIso,

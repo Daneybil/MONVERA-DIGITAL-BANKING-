@@ -20,18 +20,68 @@ import { AdminConfirmationModal } from './AdminConfirmationModal';
 
 interface AdminCustomersViewProps {
   customers: (UserProfile & { balanceMetrics?: any })[];
+  orphanedProfiles?: (UserProfile & { balanceMetrics?: any; accountClassification?: string; registrationTimestampMs?: number })[];
+  authCrossCheckAvailable?: boolean;
+  authCrossCheckWarning?: string | null;
   onSelectCustomer: (customer: UserProfile & { balanceMetrics?: any }) => void;
   onToggleStatus: (userId: string, reason: string) => Promise<void>;
   onRefreshData?: () => Promise<void>;
 }
 
+type AdminCustomerRecord = UserProfile & {
+  balanceMetrics?: any;
+  registrationTimestampMs?: number;
+  authCreatedAt?: string | null;
+  accountClassification?: string;
+};
+
+function getSafeInitials(firstName?: string | null, lastName?: string | null, email?: string | null): string {
+  const first = typeof firstName === 'string' ? firstName.trim() : '';
+  const last = typeof lastName === 'string' ? lastName.trim() : '';
+  const initials = `${first ? first[0] : ''}${last ? last[0] : ''}`.toUpperCase();
+  if (initials) return initials;
+  const mail = typeof email === 'string' ? email.trim() : '';
+  if (mail) return mail[0].toUpperCase();
+  return '?';
+}
+
+function getRegistrationTimestampMs(cust: AdminCustomerRecord): number {
+  if (typeof cust.authCreatedAt === 'string' && cust.authCreatedAt.trim()) {
+    const parsedAuth = Date.parse(cust.authCreatedAt.trim());
+    if (Number.isFinite(parsedAuth) && parsedAuth > 0) return parsedAuth;
+  }
+  const numeric = Number(cust.registrationTimestampMs);
+  if (Number.isFinite(numeric) && numeric > 0) return numeric;
+  if (typeof cust.createdAt === 'string' && cust.createdAt.trim()) {
+    const parsedCreated = Date.parse(cust.createdAt.trim());
+    if (Number.isFinite(parsedCreated) && parsedCreated > 0) return parsedCreated;
+  }
+  return 0;
+}
+
+function formatSafeRegistrationDate(cust: AdminCustomerRecord): string {
+  const ms = getRegistrationTimestampMs(cust);
+  if (ms <= 0) return '—';
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+}
+
 export const AdminCustomersView: React.FC<AdminCustomersViewProps> = ({
   customers,
+  orphanedProfiles = [],
+  authCrossCheckAvailable,
+  authCrossCheckWarning,
   onSelectCustomer,
   onToggleStatus,
   onRefreshData,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
+  const [showOrphaned, setShowOrphaned] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'frozen'>('all');
   const [kycFilter, setKycFilter] = useState<'all' | 'verified' | 'pending' | 'unverified'>('all');
 
@@ -54,29 +104,45 @@ export const AdminCustomersView: React.FC<AdminCustomersViewProps> = ({
     action: async () => {},
   });
 
-  const filteredCustomers = customers.filter((cust) => {
-    const term = searchTerm.toLowerCase();
-    const matchesSearch =
-      (cust.firstName || '').toLowerCase().includes(term) ||
-      (cust.lastName || '').toLowerCase().includes(term) ||
-      (cust.email || '').toLowerCase().includes(term) ||
-      (cust.username || '').toLowerCase().includes(term) ||
-      (cust.permanentAccountNumber || '').includes(term);
+  const dedupedByUid = Array.from(
+    (customers as AdminCustomerRecord[]).reduce((map, cust) => {
+      if (!cust?.id) return map;
+      if (!map.has(cust.id)) {
+        map.set(cust.id, cust);
+      }
+      return map;
+    }, new Map<string, AdminCustomerRecord>()).values()
+  );
 
-    const matchesStatus =
-      statusFilter === 'all' ? true : cust.status === statusFilter;
+  const filteredCustomers = dedupedByUid
+    .filter((cust) => {
+      const term = searchTerm.toLowerCase();
+      const matchesSearch =
+        (cust.firstName || '').toLowerCase().includes(term) ||
+        (cust.lastName || '').toLowerCase().includes(term) ||
+        (cust.email || '').toLowerCase().includes(term) ||
+        (cust.username || '').toLowerCase().includes(term) ||
+        (cust.permanentAccountNumber || '').includes(term);
 
-    const matchesKyc =
-      kycFilter === 'all'
-        ? true
-        : kycFilter === 'verified'
-        ? cust.kycStatus === 'verified'
-        : kycFilter === 'pending'
-        ? cust.kycStatus === 'pending'
-        : cust.kycStatus === 'unverified' || !cust.kycStatus;
+      const matchesStatus =
+        statusFilter === 'all' ? true : cust.status === statusFilter;
 
-    return matchesSearch && matchesStatus && matchesKyc;
-  });
+      const matchesKyc =
+        kycFilter === 'all'
+          ? true
+          : kycFilter === 'verified'
+          ? cust.kycStatus === 'verified'
+          : kycFilter === 'pending'
+          ? cust.kycStatus === 'pending'
+          : cust.kycStatus === 'unverified' || !cust.kycStatus;
+
+      return matchesSearch && matchesStatus && matchesKyc;
+    })
+    .sort(
+      (a, b) =>
+        getRegistrationTimestampMs(b) - getRegistrationTimestampMs(a) ||
+        String(a.id || '').localeCompare(String(b.id || ''))
+    );
 
   return (
     <div className="space-y-6">
@@ -85,20 +151,33 @@ export const AdminCustomersView: React.FC<AdminCustomersViewProps> = ({
         <div>
           <h2 className="text-2xl font-black text-slate-900 tracking-tight">Customer Account Management</h2>
           <p className="text-sm font-semibold text-slate-500 mt-0.5">
-            Search, inspect dossiers, and manage restrictions across {customers.length} registered banking clients
+            Search, inspect dossiers, and manage restrictions across {dedupedByUid.length} registered banking clients
           </p>
         </div>
 
         <div className="flex items-center gap-3">
           <div className="px-4 py-2.5 rounded-xl bg-slate-100 border border-slate-200 text-sm font-bold text-slate-700 shadow-xs">
             Total Available Liquidity: <strong className="text-slate-950 font-black font-mono ml-1">
-              ${customers
+              ${dedupedByUid
                 .reduce((acc, c) => acc + (c.balanceMetrics?.checkingBalance || 0), 0)
                 .toLocaleString('en-US', { minimumFractionDigits: 2 })}
             </strong>
           </div>
         </div>
       </div>
+
+      {/* Firebase Auth Cross-Check Warning Banner */}
+      {authCrossCheckAvailable === false && (
+        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 flex items-start gap-3 text-xs sm:text-sm font-semibold shadow-xs">
+          <AlertCircle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+          <div>
+            <div className="font-black text-amber-950">Firebase Authentication Cross-Check Incomplete</div>
+            <div className="text-amber-900 mt-0.5">
+              {authCrossCheckWarning || 'The customer directory could not be fully verified against Firebase Authentication. Existing records are preserved below for review.'}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Filter and Search Toolbar */}
       <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-4">
@@ -199,8 +278,7 @@ export const AdminCustomersView: React.FC<AdminCustomersViewProps> = ({
                               />
                             ) : (
                               <div className="w-12 h-12 rounded-2xl bg-slate-900 text-amber-400 font-black flex items-center justify-center text-base shadow-xs">
-                                {cust.firstName[0]}
-                                {cust.lastName[0]}
+                                {getSafeInitials(cust.firstName, cust.lastName, cust.email)}
                               </div>
                             )}
                             <span
@@ -259,23 +337,31 @@ export const AdminCustomersView: React.FC<AdminCustomersViewProps> = ({
 
                       {/* Account Status */}
                       <td className="p-4 sm:p-5">
-                        <span
-                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-extrabold border ${
-                            isFrozen
-                              ? 'bg-rose-50 text-rose-800 border-rose-200'
-                              : 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                          }`}
-                        >
-                          {isFrozen ? (
-                            <>
-                              <Lock className="w-3.5 h-3.5 text-rose-600 stroke-[2.5]" /> Frozen / Restricted
-                            </>
-                          ) : (
-                            <>
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 stroke-[2.5]" /> Active & Unrestricted
-                            </>
+                        <div className="flex flex-col items-start gap-1">
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-extrabold border ${
+                              isFrozen
+                                ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            }`}
+                          >
+                            {isFrozen ? (
+                              <>
+                                <Lock className="w-3.5 h-3.5 text-rose-600 stroke-[2.5]" /> Frozen / Restricted
+                              </>
+                            ) : (
+                              <>
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 stroke-[2.5]" /> Active & Unrestricted
+                              </>
+                            )}
+                          </span>
+                          {cust.accountClassification === 'PENDING_PROVISIONING' && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-900 border border-amber-300">
+                              <Clock className="w-3 h-3 text-amber-700" />
+                              Pending Provisioning
+                            </span>
                           )}
-                        </span>
+                        </div>
                       </td>
 
                       {/* Available Checking */}
@@ -290,11 +376,7 @@ export const AdminCustomersView: React.FC<AdminCustomersViewProps> = ({
 
                       {/* Reg Date */}
                       <td className="p-4 sm:p-5 text-slate-700 font-bold text-xs sm:text-sm whitespace-nowrap">
-                        {new Date(cust.createdAt).toLocaleDateString('en-US', {
-                          month: 'short',
-                          day: 'numeric',
-                          year: 'numeric',
-                        })}
+                        {formatSafeRegistrationDate(cust)}
                       </td>
 
                       {/* Actions */}
@@ -343,6 +425,50 @@ export const AdminCustomersView: React.FC<AdminCustomersViewProps> = ({
           </table>
         </div>
       </div>
+
+      {/* Read-Only Unverified / Orphaned Profiles Section */}
+      {orphanedProfiles.length > 0 && (
+        <div className="bg-amber-50/70 rounded-2xl border border-amber-200 shadow-xs overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setShowOrphaned((prev) => !prev)}
+            className="w-full px-5 py-3.5 flex items-center justify-between text-left hover:bg-amber-50 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2.5 text-xs sm:text-sm font-extrabold text-amber-950">
+              <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>Unverified / Orphaned Firestore Profiles ({orphanedProfiles.length})</span>
+              <span className="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-[10px] font-bold text-amber-900">
+                Read-Only • Not Auth-Verified
+              </span>
+            </div>
+            <ChevronRight
+              className={`w-4 h-4 text-amber-800 transition-transform ${showOrphaned ? 'rotate-90' : ''}`}
+            />
+          </button>
+          {showOrphaned && (
+            <div className="px-5 pb-4 border-t border-amber-200/80 divide-y divide-amber-200/60">
+              <p className="py-2.5 text-xs font-medium text-amber-900">
+                These Firestore profile records have no matching Firebase Authentication account. They are preserved for review and are not listed as verified customers.
+              </p>
+              {orphanedProfiles.map((op) => (
+                <div key={op.id} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div>
+                    <div className="font-bold text-slate-900">
+                      {`${op.firstName || ''} ${op.lastName || ''}`.trim() || op.email || op.id}
+                    </div>
+                    <div className="text-slate-600 font-mono text-[11px]">
+                      UID: {op.id} {op.email ? `• ${op.email}` : ''}
+                    </div>
+                  </div>
+                  <div className="text-slate-700 font-semibold">
+                    {formatSafeRegistrationDate(op)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Confirmation Modal */}
       <AdminConfirmationModal

@@ -273,8 +273,6 @@ export const WhatsAppSupportChat: React.FC = () => {
         ];
         setMessages(defaultWelcome);
         setUnreadCount(0);
-        firestoreSync.saveChatMessage(defaultWelcome[0]);
-        firestoreSync.saveChatMessage(defaultWelcome[1]);
       }
     });
 

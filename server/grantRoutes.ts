@@ -9,6 +9,9 @@ import {
   listCustomerGrantApplications,
   getCustomerGrantApplicationById,
   listAdminGrantApplications,
+  getGrantFundingReserveSummary,
+  getGrantFundingReserveLedger,
+  provisionGrantFundingReserve,
   reviewGrantApplication,
   updateGrantPaymentStatus,
   validateGrantId,
@@ -132,11 +135,62 @@ export function createGrantRouter(deps?: GrantServiceDeps): Router {
         applications: result.applications,
         summary: result.summary,
         fundingReserve: result.fundingReserve,
+        reserveHistory: result.reserveHistory,
       });
     } catch (err: any) {
       return sendGrantRouteError(res, err, 'Unable to retrieve grant applications for admin review.');
     }
   });
+
+  router.get('/api/admin/grants/reserve/history', requireAdminAuth, async (_req: AuthenticatedRequest, res: Response) => {
+    try {
+      const [fundingReserve, reserveHistory] = await Promise.all([
+        getGrantFundingReserveSummary(deps),
+        getGrantFundingReserveLedger(deps),
+      ]);
+      return res.json({
+        success: true,
+        fundingReserve,
+        reserveHistory,
+      });
+    } catch (err: any) {
+      return sendGrantRouteError(res, err, 'Unable to retrieve grant funding reserve history.');
+    }
+  });
+
+  router.post(
+    '/api/admin/grants/reserve/provision',
+    requireAdminAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const adminUid = req.auth?.uid;
+      if (!adminUid) {
+        return res.status(403).json({
+          success: false,
+          errorCode: 'FORBIDDEN',
+          error: 'Administrator identity required.',
+        });
+      }
+
+      try {
+        const result = await provisionGrantFundingReserve(
+          {
+            adminUid,
+            adminEmail: req.auth?.email,
+            payload: req.body,
+          },
+          deps
+        );
+        return res.json({
+          success: true,
+          fundingReserve: result.fundingReserve,
+          ledgerEntry: result.ledgerEntry,
+          message: result.message,
+        });
+      } catch (err: any) {
+        return sendGrantRouteError(res, err, 'Unable to update grant funding reserve.');
+      }
+    }
+  );
 
   router.patch(
     '/api/admin/grants/:grantId/review',

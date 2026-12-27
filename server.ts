@@ -598,6 +598,15 @@ export async function handleAuthRegister(
         ? existingUserData.role
         : existingUserData?.role || (isBusiness ? 'business' : 'customer');
 
+    const existingCreatedAtMs = parseRegistrationTimestampMs(existingUserData?.createdAt);
+    const memCreatedAtMs = parseRegistrationTimestampMs(memUser?.createdAt);
+    const resolvedCreatedAt =
+      existingCreatedAtMs > 0
+        ? String(existingUserData?.createdAt)
+        : memCreatedAtMs > 0
+          ? String(memUser?.createdAt)
+          : nowIso;
+
     const finalUser: UserProfile = {
       ...(memUser || {}),
       ...(existingUserData || {}),
@@ -625,7 +634,7 @@ export async function handleAuthRegister(
         memUser?.membershipTier ||
         (isBusiness ? 'Business Platinum' : 'Premier'),
       twoFactorEnabled: Boolean(existingUserData?.twoFactorEnabled ?? memUser?.twoFactorEnabled ?? false),
-      createdAt: existingUserData?.createdAt || memUser?.createdAt || nowIso,
+      createdAt: resolvedCreatedAt,
       businessName:
         existingUserData?.businessName ||
         memUser?.businessName ||
@@ -4531,27 +4540,34 @@ app.post('/api/notifications/read-all', requireFirebaseAuth, (req: Authenticated
   handleMarkAllNotificationsRead(req, res)
 );
 
-app.post('/api/support/reply', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/support/reply', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
   const { notificationId, userId, message } = req.body || {};
   const cleanMessage = typeof message === 'string' ? message.trim() : '';
-  if (!notificationId || !userId || !cleanMessage) {
+  if (!notificationId || !cleanMessage) {
     return res.status(400).json({ error: 'Missing required parameters' });
   }
 
   const callerUid = req.auth?.uid;
-  const isCallerAdmin = callerUid
-    ? await isCallerAdministrator(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
-    : false;
-
-  if (!callerUid && !isCallerAdmin) {
+  if (!callerUid) {
     return res.status(401).json({ error: 'UNAUTHORIZED: Authentication required to reply to support tickets.' });
   }
 
-  if (callerUid && !isCallerAdmin && userId !== callerUid) {
+  const isCallerAdmin = await isCallerAdministrator(
+    callerUid,
+    req.auth?.email,
+    req.auth,
+    req.headers['x-admin-session'] as string | undefined
+  );
+
+  if (isCallerAdmin && !userId) {
+    return res.status(400).json({ error: 'Missing required parameters' });
+  }
+
+  if (!isCallerAdmin && userId && userId !== callerUid) {
     return res.status(403).json({ error: 'FORBIDDEN: You can only reply to your own support notices.' });
   }
 
-  const effectiveUserId = callerUid && !isCallerAdmin ? callerUid : userId;
+  const effectiveUserId = isCallerAdmin ? userId : callerUid;
   const nowIso = new Date().toISOString();
 
   if (isFirebaseAdminConfigured()) {
@@ -4564,20 +4580,42 @@ app.post('/api/support/reply', optionalFirebaseAuth, async (req: AuthenticatedRe
           return res.status(403).json({ error: 'FORBIDDEN: You are not authorized to reply to this notice.' });
         }
 
-        let senderName = isCallerAdmin ? 'Specialist' : 'Valued Customer';
+        const replyActorUid = isCallerAdmin ? (callerUid || 'monvera_admin') : effectiveUserId;
+        let senderName = isCallerAdmin ? 'Monvera Support Specialist' : 'Valued Customer';
         let senderAvatar: string | undefined;
         try {
-          const uSnap = await adminFirestore.collection('users').doc(effectiveUserId).get();
-          if (uSnap.exists) {
-            const u = uSnap.data() as any;
-            const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim();
-            if (fullName) senderName = fullName;
-            senderAvatar = u.avatarUrl;
+          if (isCallerAdmin) {
+            if (callerUid) {
+              const adminSnap = await adminFirestore.collection('users').doc(callerUid).get();
+              if (adminSnap.exists) {
+                const a = adminSnap.data() as any;
+                const fullName = `${a.firstName || ''} ${a.lastName || ''}`.trim();
+                if (fullName) senderName = fullName;
+                senderAvatar = a.avatarUrl;
+              } else {
+                const memAdmin = db.users.get(callerUid);
+                if (memAdmin) {
+                  senderName = `${memAdmin.firstName} ${memAdmin.lastName}`.trim() || senderName;
+                  senderAvatar = memAdmin.avatarUrl;
+                }
+              }
+            }
+            if (senderName === 'Monvera Support Specialist' && req.auth?.email) {
+              senderName = req.auth.email;
+            }
           } else {
-            const memUser = db.users.get(effectiveUserId);
-            if (memUser) {
-              senderName = `${memUser.firstName} ${memUser.lastName}`.trim() || senderName;
-              senderAvatar = memUser.avatarUrl;
+            const uSnap = await adminFirestore.collection('users').doc(effectiveUserId).get();
+            if (uSnap.exists) {
+              const u = uSnap.data() as any;
+              const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim();
+              if (fullName) senderName = fullName;
+              senderAvatar = u.avatarUrl;
+            } else {
+              const memUser = db.users.get(effectiveUserId);
+              if (memUser) {
+                senderName = `${memUser.firstName} ${memUser.lastName}`.trim() || senderName;
+                senderAvatar = memUser.avatarUrl;
+              }
             }
           }
         } catch {}
@@ -4586,7 +4624,7 @@ app.post('/api/support/reply', optionalFirebaseAuth, async (req: AuthenticatedRe
           id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           sender: isCallerAdmin ? ('support' as const) : ('user' as const),
           senderRole: isCallerAdmin ? ('ADMIN' as const) : ('CUSTOMER' as const),
-          senderId: effectiveUserId,
+          senderId: replyActorUid,
           senderName,
           ...(senderAvatar ? { senderAvatar } : {}),
           message: cleanMessage,
@@ -4989,9 +5027,39 @@ function isFakeAccount(user: { id?: string; email?: string; role?: string }): bo
   return false;
 }
 
+export function parseRegistrationTimestampMs(value: unknown): number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return 0;
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+  if (value && typeof (value as any).toMillis === 'function') {
+    try {
+      const ms = (value as any).toMillis();
+      return Number.isFinite(ms) && ms > 0 ? ms : 0;
+    } catch {
+      return 0;
+    }
+  }
+  if (value && typeof (value as any).seconds === 'number') {
+    const ms = (value as any).seconds * 1000;
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  }
+  return 0;
+}
+
 export interface AdminReadEndpointDeps {
   firestore?: typeof adminFirestore;
+  adminAuth?: {
+    listUsers: (maxResults?: number, pageToken?: string) => Promise<{ users: any[]; pageToken?: string }>;
+  };
   isFirebaseAdminConfiguredFn?: typeof isFirebaseAdminConfigured;
+  adminEmails?: string[];
+  adminUids?: string[];
 }
 
 export async function handleGetAdminOverview(
@@ -5139,7 +5207,7 @@ app.get('/api/admin/overview', requireAdminAuth, (req: AuthenticatedRequest, res
 );
 
 export async function handleGetAdminCustomers(
-  _req: AuthenticatedRequest,
+  req: AuthenticatedRequest,
   res: Response,
   deps?: AdminReadEndpointDeps
 ) {
@@ -5155,77 +5223,195 @@ export async function handleGetAdminCustomers(
   }
 
   const fs = deps?.firestore || adminFirestore;
+  const authService = deps?.adminAuth || (configured ? adminAuth : null);
+  const adminEmailsSet = new Set(
+    (deps?.adminEmails || getConfiguredAdminEmails()).map((e) => e.toLowerCase().trim()).filter(Boolean)
+  );
+  const adminUidsSet = new Set(
+    (
+      deps?.adminUids ||
+      [process.env.ADMIN_UIDS, process.env.ADMIN_UID]
+        .filter(Boolean)
+        .join(',')
+        .split(/[,;\s]+/)
+    )
+      .map((u) => u.replace(/^["']|["']$/g, '').trim())
+      .filter(Boolean)
+  );
+  const callerUid = req?.auth?.uid || '';
+
+  const isExcludedAdminRecord = (
+    uid: string,
+    email?: string,
+    role?: string,
+    customClaims?: Record<string, any>
+  ): boolean => {
+    if (!uid || uid === 'usr_admin') return true;
+    if (callerUid && uid === callerUid) return true;
+    if (role === 'admin' || role === 'super_admin') return true;
+    if (adminUidsSet.has(uid)) return true;
+    const normalizedEmail = (email || '').toLowerCase().trim();
+    if (normalizedEmail && adminEmailsSet.has(normalizedEmail)) return true;
+    if (
+      customClaims &&
+      (customClaims.admin === true ||
+        customClaims.role === 'admin' ||
+        customClaims.role === 'super_admin')
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   try {
     const [usersSnap, accountsSnap] = await Promise.all([
       fs.collection('users').get(),
       fs.collection('accounts').get(),
     ]);
 
+    // Cross-reference against authoritative Firebase Authentication user records (read-only)
+    let authCrossCheckAvailable = false;
+    let authCrossCheckWarning: string | null = null;
+    const authUsersByUid = new Map<string, any>();
+    if (authService && typeof authService.listUsers === 'function') {
+      try {
+        let nextPageToken: string | undefined;
+        let pages = 0;
+        const maxPages = 50;
+        do {
+          const result = await authService.listUsers(1000, nextPageToken);
+          for (const authUser of result.users || []) {
+            if (authUser?.uid) {
+              authUsersByUid.set(authUser.uid, authUser);
+            }
+          }
+          nextPageToken = result.pageToken;
+          pages += 1;
+        } while (nextPageToken && pages < maxPages);
+
+        if (nextPageToken) {
+          authCrossCheckAvailable = false;
+          authCrossCheckWarning = `Firebase Authentication cross-check is incomplete (stopped after ${maxPages} pages with additional users remaining). Customer verification status may be incomplete.`;
+          console.warn(`[GET /api/admin/customers] ${authCrossCheckWarning}`);
+        } else {
+          authCrossCheckAvailable = true;
+        }
+      } catch (authErr: any) {
+        authCrossCheckAvailable = false;
+        authCrossCheckWarning = `Firebase Authentication cross-check unavailable (${authErr?.code || 'AUTH_LIST_FAILED'}). Displayed profiles could not be fully verified against Firebase Auth.`;
+        console.warn('[GET /api/admin/customers] Firebase Auth listUsers unavailable:', authErr?.code || authErr?.message || authErr);
+      }
+    } else {
+      authCrossCheckWarning = 'Firebase Authentication Admin service is unavailable. Displayed profiles could not be verified against Firebase Auth.';
+    }
+
     const accountsMap = new Map<string, any>();
     accountsSnap.forEach((doc) => {
       accountsMap.set(doc.id, doc.data());
     });
 
-    const firestoreUsers: any[] = [];
-    usersSnap.forEach((doc) => {
-      const d = doc.data() || {};
-      if (!isFakeAccount({ id: doc.id, ...d })) {
-        firestoreUsers.push({ id: doc.id, ...d });
-      }
-    });
-
     const userMap = new Map<string, any>();
+    const orphanedProfiles: any[] = [];
 
-    for (const fu of firestoreUsers) {
-      const cleanAcc = sanitizeAccountNumber(fu.permanentAccountNumber || fu.accountNumber);
-      const uidData = accountsMap.get(fu.id) || null;
-      const legacyData = cleanAcc && cleanAcc !== fu.id ? accountsMap.get(cleanAcc) || null : null;
+    const sortNewestFirst = (a: any, b: any) =>
+      (b.registrationTimestampMs || 0) - (a.registrationTimestampMs || 0) ||
+      String(a.id || '').localeCompare(String(b.id || ''));
+
+    usersSnap.forEach((doc) => {
+      const uid = doc.id;
+      const d = doc.data() || {};
+      if (isFakeAccount({ id: uid, ...d })) return;
+
+      const authRecord = authUsersByUid.get(uid) || null;
+      const effectiveEmail = authRecord?.email || d.email || '';
+      const claims = authRecord?.customClaims || undefined;
+      if (isExcludedAdminRecord(uid, effectiveEmail, d.role, claims)) return;
+
+      const cleanAcc = sanitizeAccountNumber(d.permanentAccountNumber || d.accountNumber);
+      const uidData = accountsMap.get(uid) || null;
+      const legacyData = cleanAcc && cleanAcc !== uid ? accountsMap.get(cleanAcc) || null : null;
       const selection = selectAuthoritativeAccountDocData({
-        uid: fu.id,
+        uid,
         uidExists: Boolean(uidData),
         uidData,
         legacyAccNumber: cleanAcc || undefined,
         legacyExists: Boolean(legacyData),
         legacyData,
-        userEmail: fu.email,
+        userEmail: effectiveEmail,
       });
       const ad = selection.data;
-      let balanceMetrics: any;
-      if (ad) {
-        balanceMetrics = resolveCustomerPreviewBalanceMetrics(ad, {
-          userId: fu.id,
-          accountNumber: cleanAcc,
+
+      // Read-only balance metrics: NEVER read from or mutate in-memory db.users during GET
+      const balanceMetrics = ad
+        ? resolveCustomerPreviewBalanceMetrics(ad, {
+            userId: uid,
+            accountNumber: cleanAcc,
+          })
+        : {
+            checkingBalance: 0,
+            savingsBalance: 0,
+            investedBalance: 0,
+            accruedEarnings: 0,
+            totalBalance: 0,
+            availableBalance: 0,
+            pendingBalance: 0,
+            loanBalance: 0,
+            accounts: [],
+          };
+
+      const authCreationRaw = authRecord?.metadata?.creationTime;
+      const authTsMs = parseRegistrationTimestampMs(authCreationRaw);
+      const firestoreTsMs = parseRegistrationTimestampMs(d.createdAt);
+      const registrationTimestampMs = authTsMs > 0 ? authTsMs : firestoreTsMs;
+      const authCreatedAt = authTsMs > 0 ? new Date(authTsMs).toISOString() : null;
+      const hasAccountLedger = Boolean(ad);
+
+      if (authCrossCheckAvailable && !authRecord) {
+        // Orphaned Firestore profile: preserve for investigation, do NOT present as verified genuine customer
+        orphanedProfiles.push({
+          ...d,
+          id: uid,
+          authVerified: false,
+          hasAccountLedger,
+          accountClassification: 'ORPHANED_PROFILE',
+          registrationTimestampMs,
+          authCreatedAt: null,
+          balanceMetrics,
         });
-      } else if (db.users.has(fu.id)) {
-        balanceMetrics = db.getUserBalanceMetrics(fu.id);
-      } else {
-        balanceMetrics = {
-          checkingBalance: 0,
-          savingsBalance: 0,
-          investedBalance: 0,
-          accruedEarnings: 0,
-          totalBalance: 0,
-          availableBalance: 0,
-          pendingBalance: 0,
-          loanBalance: 0,
-          accounts: [],
-        };
+        return;
       }
 
-      userMap.set(fu.id, {
-        ...fu,
+      const accountClassification = authCrossCheckAvailable
+        ? hasAccountLedger
+          ? 'GENUINE'
+          : 'PENDING_PROVISIONING'
+        : hasAccountLedger
+          ? 'UNVERIFIED_AUTH'
+          : 'PENDING_PROVISIONING';
+
+      userMap.set(uid, {
+        ...d,
+        id: uid,
+        email: d.email || authRecord?.email || '',
+        authVerified: authCrossCheckAvailable ? true : undefined,
+        hasAccountLedger,
+        accountClassification,
+        authCreatedAt,
+        registrationTimestampMs,
         balanceMetrics,
       });
+    });
 
-      if (!db.users.has(fu.id)) {
-        db.users.set(fu.id, fu as UserProfile);
-      } else {
-        Object.assign(db.users.get(fu.id)!, fu);
-      }
-    }
+    const customers = Array.from(userMap.values()).sort(sortNewestFirst);
+    orphanedProfiles.sort(sortNewestFirst);
 
-    const customers = Array.from(userMap.values());
-    return res.json({ success: true, customers });
+    return res.json({
+      success: true,
+      customers,
+      orphanedProfiles,
+      authCrossCheckAvailable,
+      authCrossCheckWarning,
+    });
   } catch (err: any) {
     console.error('[GET /api/admin/customers] Firestore read failed:', err?.code || '', err?.message || err);
     const classified = classifyFirestoreReadError(err);
@@ -6987,24 +7173,23 @@ app.post('/api/loans/repay', requireFirebaseAuth, (req: AuthenticatedRequest, re
 );
 
 // --- SUPPORT CHAT LIVE PERSISTENCE ---
-app.get('/api/support/messages', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+app.get('/api/support/messages', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
   const callerUid = req.auth?.uid;
-  const isCallerAdmin = callerUid
-    ? await isCallerAdministrator(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
-    : false;
-
-  if (!callerUid && !isCallerAdmin) {
+  if (!callerUid) {
     return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required to access support messages.' });
   }
+
+  const isCallerAdmin = await isCallerAdministrator(
+    callerUid,
+    req.auth?.email,
+    req.auth,
+    req.headers['x-admin-session'] as string | undefined
+  );
 
   const requestedUserId = (req.query.userId as string | undefined)?.trim();
 
   if (!isCallerAdmin && requestedUserId && requestedUserId !== callerUid) {
     return res.status(403).json({ error: 'FORBIDDEN: You are not authorized to access another customer\'s support chat.' });
-  }
-
-  if (!requestedUserId && !isCallerAdmin) {
-    return res.status(403).json({ error: 'FORBIDDEN: userId is required for customer support chat access.' });
   }
 
   const targetUserId = isCallerAdmin ? requestedUserId : callerUid;
@@ -7046,34 +7231,298 @@ app.get('/api/support/messages', optionalFirebaseAuth, async (req: Authenticated
   res.json({ messages });
 });
 
-app.post('/api/support/messages', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const callerUid = req.auth?.uid;
-  const isCallerAdmin = callerUid
-    ? await isCallerAdministrator(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
-    : false;
+export function isSafeAttachmentUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (/^https:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+  if (/^data:image\/svg/i.test(trimmed)) return false;
+  return /^data:(image\/(?:png|jpeg|jpg|webp|gif|bmp|avif|tiff|heic|heif)|application\/pdf|application\/msword|application\/vnd\.openxmlformats-officedocument\.[a-zA-Z0-9.+-]+|text\/plain)(?:;[a-zA-Z0-9.=+-]+)*;base64,/i.test(
+    trimmed
+  );
+}
 
-  if (!callerUid && !isCallerAdmin) {
+export interface SupportRouteDeps {
+  firestore?: any;
+  isFirebaseAdminConfiguredFn?: () => boolean;
+  isCallerAdministratorFn?: (
+    uid: string,
+    email?: string,
+    auth?: any,
+    adminSessionHeader?: string
+  ) => Promise<boolean>;
+}
+
+const VALID_SUPPORT_STATUSES = new Set(['sent', 'delivered', 'read']);
+
+function resolveMonotonicSupportStatus(
+  existingStatus: unknown,
+  candidateStatus: unknown
+): 'sent' | 'delivered' | 'read' {
+  const normExisting =
+    typeof existingStatus === 'string' && VALID_SUPPORT_STATUSES.has(existingStatus)
+      ? (existingStatus as 'sent' | 'delivered' | 'read')
+      : 'sent';
+  const normCandidate =
+    typeof candidateStatus === 'string' && VALID_SUPPORT_STATUSES.has(candidateStatus)
+      ? (candidateStatus as 'sent' | 'delivered' | 'read')
+      : 'sent';
+
+  // Explicit state-transition rules (never allow downgrades):
+  // read is terminal; delivered may only advance to read; sent may advance to delivered or read.
+  if (normExisting === 'read' || normCandidate === 'read') return 'read';
+  if (normExisting === 'delivered' || normCandidate === 'delivered') return 'delivered';
+  return 'sent';
+}
+
+function mergeSupportRetryMessage(
+  existingData: Record<string, any> | null,
+  freshMsg: Record<string, any>
+): Record<string, any> {
+  if (!existingData) return freshMsg;
+  const preservedStatus = resolveMonotonicSupportStatus(existingData.status, freshMsg.status);
+
+  const merged: Record<string, any> = {
+    ...freshMsg,
+    id: existingData.id || freshMsg.id,
+    userId: existingData.userId || freshMsg.userId,
+    sender: existingData.sender || freshMsg.sender,
+    senderId: existingData.senderId ?? freshMsg.senderId,
+    senderName: existingData.senderName || freshMsg.senderName,
+    senderRole: existingData.senderRole || freshMsg.senderRole,
+    status: preservedStatus,
+  };
+  if (existingData.senderAvatar !== undefined) {
+    merged.senderAvatar = existingData.senderAvatar;
+  }
+  if (existingData.userEmail !== undefined) {
+    merged.userEmail = existingData.userEmail;
+  }
+  if (existingData.userAccountNumber !== undefined) {
+    merged.userAccountNumber = existingData.userAccountNumber;
+  }
+  // Preserve existing readAt whenever already recorded on a read message
+  if (preservedStatus === 'read') {
+    if (existingData.readAt !== undefined) {
+      merged.readAt = existingData.readAt;
+    } else if (freshMsg.readAt !== undefined) {
+      merged.readAt = freshMsg.readAt;
+    }
+  }
+  return merged;
+}
+
+/**
+ * Reconciles the in-memory supportMessages cache with a committed Firestore document
+ * without ever downgrading a newer concurrent read/delivered state already in cache.
+ */
+function reconcileSupportCacheEntry(committedMsg: Record<string, any>): Record<string, any> {
+  const existingMem = db.supportMessages.get(committedMsg.id) || null;
+  let reconciled = committedMsg;
+  if (
+    existingMem &&
+    existingMem.userId === committedMsg.userId &&
+    existingMem.sender === committedMsg.sender
+  ) {
+    const resolvedStatus = resolveMonotonicSupportStatus(existingMem.status, committedMsg.status);
+    if (resolvedStatus !== committedMsg.status) {
+      reconciled = mergeSupportRetryMessage(existingMem, committedMsg);
+    } else if (
+      resolvedStatus === 'read' &&
+      committedMsg.readAt === undefined &&
+      existingMem.readAt !== undefined
+    ) {
+      reconciled = { ...committedMsg, readAt: existingMem.readAt };
+    }
+  }
+  db.supportMessages.set(reconciled.id, reconciled);
+  return reconciled;
+}
+
+export const READ_RECEIPT_MAX_BATCH_SIZE = 450;
+
+export async function handlePostSupportMessage(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: SupportRouteDeps
+) {
+  const callerUid = req.auth?.uid;
+  if (!callerUid) {
     return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required to send support messages.' });
   }
 
+  const checkAdmin = deps?.isCallerAdministratorFn || isCallerAdministrator;
+  const isAdminConfigured = deps?.isFirebaseAdminConfiguredFn || isFirebaseAdminConfigured;
+  const firestore = deps?.firestore || adminFirestore;
+
+  const isCallerAdmin = await checkAdmin(
+    callerUid,
+    req.auth?.email,
+    req.auth,
+    req.headers?.['x-admin-session'] as string | undefined
+  );
+
   const msg = req.body;
-  if (!msg || !msg.id || !msg.userId) {
+  if (!msg || typeof msg.id !== 'string' || !msg.id.trim()) {
+    return res.status(400).json({ error: 'Valid message with id required.' });
+  }
+
+  if (isCallerAdmin && (!msg.userId || typeof msg.userId !== 'string' || !msg.userId.trim())) {
     return res.status(400).json({ error: 'Valid message with id and userId required.' });
   }
 
-  if (!isCallerAdmin && msg.userId !== callerUid) {
+  if (!isCallerAdmin && msg.userId && msg.userId !== callerUid) {
     return res.status(403).json({ error: 'FORBIDDEN: You can only send support messages in your own conversation.' });
   }
 
-  const cleanMsg = {
-    ...msg,
-    status: msg.status || 'sent',
-    syncedAt: new Date().toISOString(),
+  // Prevent customers from spoofing support/admin/system sender identity
+  const requestedSender = typeof msg.sender === 'string' ? msg.sender.trim().toLowerCase() : 'user';
+  if (!isCallerAdmin && requestedSender !== 'user') {
+    return res.status(403).json({ error: 'FORBIDDEN: Customers cannot create support- or admin-authored messages.' });
+  }
+  const requestedSenderRole = typeof msg.senderRole === 'string' ? msg.senderRole.trim().toUpperCase() : '';
+  if (!isCallerAdmin && requestedSenderRole && !['USER', 'CUSTOMER'].includes(requestedSenderRole)) {
+    return res.status(403).json({ error: 'FORBIDDEN: Customers cannot claim a privileged sender role.' });
+  }
+
+  const effectiveUserId = isCallerAdmin ? msg.userId.trim() : callerUid;
+  const effectiveSender = isCallerAdmin ? 'support' : 'user';
+  const nowIso = new Date().toISOString();
+  const safeId = msg.id.trim();
+
+  // Validate only explicitly allowlisted message content and attachment fields (never spread arbitrary body keys)
+  const rawMessageText = typeof msg.message === 'string' ? msg.message : '';
+  const rawTimestamp = typeof msg.timestamp === 'string' && msg.timestamp.trim() ? msg.timestamp.trim() : '';
+  const parsedTsMs = rawTimestamp ? Date.parse(rawTimestamp) : NaN;
+  const safeTimestamp = Number.isFinite(parsedTsMs) && parsedTsMs > 0 ? new Date(parsedTsMs).toISOString() : nowIso;
+
+  const attachmentFields: Record<string, any> = {};
+  if (isSafeAttachmentUrl(msg.attachmentUrl)) {
+    attachmentFields.attachmentUrl = msg.attachmentUrl.trim();
+    if (msg.attachmentType === 'image' || msg.attachmentType === 'document') {
+      attachmentFields.attachmentType = msg.attachmentType;
+    }
+    if (typeof msg.attachmentName === 'string' && msg.attachmentName.trim()) {
+      attachmentFields.attachmentName = msg.attachmentName.trim().slice(0, 255);
+    }
+    if (typeof msg.attachmentSize === 'number' && Number.isFinite(msg.attachmentSize) && msg.attachmentSize >= 0) {
+      attachmentFields.attachmentSize = msg.attachmentSize;
+    }
+  }
+
+  // Derive sender identity & metadata from trusted server/profile sources (ignore customer-supplied privileged fields)
+  let trustedSenderName = isCallerAdmin ? 'Monvera Support Specialist' : 'Valued Customer';
+  let trustedSenderAvatar: string | undefined;
+  let trustedUserEmail: string | undefined = !isCallerAdmin ? req.auth?.email : undefined;
+  let trustedUserAccountNumber: string | undefined;
+
+  const resolveProfileForActor = async (actorUid: string) => {
+    if (isAdminConfigured()) {
+      try {
+        const snap = await firestore.collection('users').doc(actorUid).get();
+        if (snap.exists) {
+          return snap.data() as Record<string, any>;
+        }
+      } catch {}
+    }
+    return db.users.get(actorUid) || null;
   };
 
-  if (isFirebaseAdminConfigured()) {
+  const actorProfile = await resolveProfileForActor(callerUid);
+  if (actorProfile) {
+    const fullName = `${actorProfile.firstName || ''} ${actorProfile.lastName || ''}`.trim();
+    if (fullName) trustedSenderName = fullName;
+    if (typeof actorProfile.avatarUrl === 'string' && /^https?:\/\//i.test(actorProfile.avatarUrl.trim())) {
+      trustedSenderAvatar = actorProfile.avatarUrl.trim();
+    }
+    if (!isCallerAdmin) {
+      if (typeof actorProfile.email === 'string' && actorProfile.email.trim()) {
+        trustedUserEmail = actorProfile.email.trim();
+      }
+      if (typeof actorProfile.permanentAccountNumber === 'string' && actorProfile.permanentAccountNumber.trim()) {
+        trustedUserAccountNumber = actorProfile.permanentAccountNumber.trim();
+      }
+    }
+  }
+  if (isCallerAdmin && trustedSenderName === 'Monvera Support Specialist' && req.auth?.email) {
+    trustedSenderName = req.auth.email;
+  }
+
+  const allowedAdminRoles = new Set(['ADMIN', 'SUPPORT_REP', 'COMPLIANCE', 'Support Specialist']);
+  const safeAdminRole =
+    typeof msg.senderRole === 'string' && allowedAdminRoles.has(msg.senderRole.trim())
+      ? msg.senderRole.trim()
+      : 'Support Specialist';
+
+  const baseCleanMsg: Record<string, any> = {
+    id: safeId,
+    userId: effectiveUserId,
+    sender: effectiveSender,
+    senderId: callerUid,
+    senderName: trustedSenderName,
+    senderRole: isCallerAdmin ? safeAdminRole : 'CUSTOMER',
+    ...(trustedSenderAvatar ? { senderAvatar: trustedSenderAvatar } : {}),
+    ...(!isCallerAdmin && trustedUserEmail ? { userEmail: trustedUserEmail } : {}),
+    ...(!isCallerAdmin && trustedUserAccountNumber ? { userAccountNumber: trustedUserAccountNumber } : {}),
+    message: rawMessageText,
+    timestamp: safeTimestamp,
+    status: 'sent',
+    syncedAt: nowIso,
+    ...attachmentFields,
+  };
+
+  let finalMsg = baseCleanMsg;
+  let deduplicated = false;
+  let firestorePersisted = false;
+
+  const isOwnershipViolation = (existingData: Record<string, any> | null) => {
+    if (!existingData) return false;
+    if (!isCallerAdmin && (existingData.userId !== callerUid || existingData.sender !== 'user')) {
+      return true;
+    }
+    if (isCallerAdmin && existingData.userId && existingData.userId !== effectiveUserId) {
+      return true;
+    }
+    return false;
+  };
+
+  if (isAdminConfigured()) {
     try {
-      await adminFirestore.collection('support_messages').doc(cleanMsg.id).set(cleanMsg, { merge: true });
+      const msgRef = firestore.collection('support_messages').doc(safeId);
+      if (typeof firestore.runTransaction === 'function') {
+        const txResult = await firestore.runTransaction(async (tx: any) => {
+          const existingSnap = await tx.get(msgRef);
+          const existingData = existingSnap.exists ? existingSnap.data() || {} : null;
+          if (isOwnershipViolation(existingData)) {
+            return { forbidden: true as const, final: null, existed: true };
+          }
+          const resolved = mergeSupportRetryMessage(existingData, baseCleanMsg);
+          tx.set(msgRef, resolved, { merge: true });
+          return { forbidden: false as const, final: resolved, existed: Boolean(existingData) };
+        });
+        if (txResult.forbidden) {
+          return res.status(403).json({ error: 'FORBIDDEN: You cannot modify this support message.' });
+        }
+        finalMsg = txResult.final!;
+        deduplicated = txResult.existed;
+      } else {
+        const existingSnap = await msgRef.get();
+        const existingData = existingSnap.exists ? existingSnap.data() || {} : null;
+        if (isOwnershipViolation(existingData)) {
+          return res.status(403).json({ error: 'FORBIDDEN: You cannot modify this support message.' });
+        }
+        finalMsg = mergeSupportRetryMessage(existingData, baseCleanMsg);
+        deduplicated = Boolean(existingData);
+        await msgRef.set(finalMsg, { merge: true });
+      }
+      firestorePersisted = true;
     } catch (err: any) {
       console.error('[/api/support/messages POST] Firestore persistence failure:', err?.message || err);
       return res.status(500).json({
@@ -7081,65 +7530,176 @@ app.post('/api/support/messages', optionalFirebaseAuth, async (req: Authenticate
         error: 'Failed to persist support message to database. Please retry.',
       });
     }
+  } else {
+    const existingMem = db.supportMessages.get(safeId) || null;
+    if (isOwnershipViolation(existingMem)) {
+      return res.status(403).json({ error: 'FORBIDDEN: You cannot modify this support message.' });
+    }
+    finalMsg = mergeSupportRetryMessage(existingMem, baseCleanMsg);
+    deduplicated = Boolean(existingMem);
   }
 
-  db.supportMessages.set(cleanMsg.id, cleanMsg);
+  // Reconcile cache monotonically so a concurrent committed read/delivered state is never downgraded
+  finalMsg = reconcileSupportCacheEntry(finalMsg);
 
-  res.json({ success: true, message: cleanMsg });
-});
+  return res.json({ success: true, message: finalMsg, deduplicated, firestorePersisted });
+}
 
-app.post('/api/support/messages/read', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/support/messages', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handlePostSupportMessage(req, res)
+);
+
+export async function handleMarkSupportMessagesRead(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: SupportRouteDeps
+) {
   const callerUid = req.auth?.uid;
-  const isCallerAdmin = callerUid
-    ? await isCallerAdministrator(callerUid, req.auth?.email, req.auth, req.headers['x-admin-session'] as string | undefined)
-    : false;
-
-  if (!callerUid && !isCallerAdmin) {
+  if (!callerUid) {
     return res.status(401).json({ error: 'UNAUTHORIZED: Authentication is required to update support message read status.' });
   }
 
+  const checkAdmin = deps?.isCallerAdministratorFn || isCallerAdministrator;
+  const isAdminConfigured = deps?.isFirebaseAdminConfiguredFn || isFirebaseAdminConfigured;
+  const firestore = deps?.firestore || adminFirestore;
+
+  const isCallerAdmin = await checkAdmin(
+    callerUid,
+    req.auth?.email,
+    req.auth,
+    req.headers?.['x-admin-session'] as string | undefined
+  );
+
   const { userId, role } = req.body || {};
-  if (!userId) {
+  if (isCallerAdmin && !userId) {
     return res.status(400).json({ error: 'userId is required' });
   }
 
-  if (!isCallerAdmin && userId !== callerUid) {
+  if (!isCallerAdmin && userId && userId !== callerUid) {
     return res.status(403).json({ error: 'FORBIDDEN: You cannot modify another customer\'s support chat.' });
   }
 
-  const targetSender = role === 'admin' ? 'user' : 'support';
+  const effectiveUserId = isCallerAdmin ? userId : callerUid;
+  const targetSender = isCallerAdmin && role === 'admin' ? 'user' : 'support';
   const readAt = new Date().toISOString();
+  let updatedCount = 0;
+  let totalBatches = 0;
+  let committedBatches = 0;
 
-  for (const [id, msg] of db.supportMessages.entries()) {
-    if (msg.userId === userId && msg.sender === targetSender) {
-      db.supportMessages.set(id, { ...msg, status: 'read', readAt });
-    }
-  }
-
-  if (isFirebaseAdminConfigured()) {
+  // Persist to Firestore in conservative chunks of 450 (below Firestore's 500-write batch limit).
+  // Reconcile in-memory cache strictly per committed batch so failed/uncommitted batches never mutate cache.
+  if (isAdminConfigured()) {
+    let snap: any;
     try {
-      const snap = await adminFirestore
+      snap = await firestore
         .collection('support_messages')
-        .where('userId', '==', userId)
+        .where('userId', '==', effectiveUserId)
         .where('sender', '==', targetSender)
         .get();
-      if (!snap.empty) {
-        const batch = adminFirestore.batch();
-        snap.docs.forEach((d) => {
-          const data = d.data();
-          if (data.status !== 'read') {
-            batch.set(d.ref, { status: 'read', readAt }, { merge: true });
+    } catch (err: any) {
+      console.error('[/api/support/messages/read POST] Firestore query failure:', {
+        code: err?.code || 'QUERY_FAILED',
+      });
+      return res.status(500).json({
+        success: false,
+        partialFailure: false,
+        error: 'Failed to retrieve support messages for read receipt update. Please retry.',
+        totalBatches: 0,
+        committedBatches: 0,
+        failedBatchIndex: null,
+        updatedCount: 0,
+        pendingCount: 0,
+      });
+    }
+
+    const unreadItems: Array<{ id: string; ref: any; readAt: string }> = [];
+    if (snap && !snap.empty && Array.isArray(snap.docs)) {
+      snap.docs.forEach((d: any) => {
+        const data = d.data() || {};
+        // Strict defense-in-depth ownership and sender check before queueing any write
+        if (data.userId !== effectiveUserId || data.sender !== targetSender) return;
+        if (data.status === 'read') return;
+        const preservedReadAt =
+          typeof data.readAt === 'string' && data.readAt.trim() ? data.readAt.trim() : readAt;
+        const docId = typeof data.id === 'string' && data.id.trim() ? data.id.trim() : d.id;
+        unreadItems.push({ id: docId, ref: d.ref, readAt: preservedReadAt });
+      });
+    }
+
+    totalBatches = Math.ceil(unreadItems.length / READ_RECEIPT_MAX_BATCH_SIZE);
+
+    for (let i = 0; i < unreadItems.length; i += READ_RECEIPT_MAX_BATCH_SIZE) {
+      const batchIndex = Math.floor(i / READ_RECEIPT_MAX_BATCH_SIZE) + 1;
+      const chunk = unreadItems.slice(i, i + READ_RECEIPT_MAX_BATCH_SIZE);
+      const batch = firestore.batch();
+      chunk.forEach((item) => {
+        batch.set(item.ref, { status: 'read', readAt: item.readAt }, { merge: true });
+      });
+
+      try {
+        await batch.commit();
+        committedBatches += 1;
+        updatedCount += chunk.length;
+        // Reconcile ONLY records from this successfully committed Firestore batch
+        chunk.forEach((item) => {
+          const cached = db.supportMessages.get(item.id);
+          if (
+            cached &&
+            cached.userId === effectiveUserId &&
+            cached.sender === targetSender &&
+            cached.status !== 'read'
+          ) {
+            const cachedReadAt =
+              typeof cached.readAt === 'string' && cached.readAt.trim()
+                ? cached.readAt.trim()
+                : item.readAt;
+            db.supportMessages.set(item.id, { ...cached, status: 'read', readAt: cachedReadAt });
           }
         });
-        await batch.commit();
+      } catch (err: any) {
+        const pendingCount = unreadItems.length - updatedCount;
+        console.error('[/api/support/messages/read POST] Firestore persistence failure:', {
+          batchIndex,
+          totalBatches,
+          committedBatches,
+          updatedCount,
+          pendingCount,
+          code: err?.code || 'BATCH_COMMIT_FAILED',
+        });
+        return res.status(500).json({
+          success: false,
+          partialFailure: committedBatches > 0,
+          error:
+            committedBatches > 0
+              ? 'Read receipts were only partially persisted to database. Please retry to complete remaining messages.'
+              : 'Failed to persist read receipt to database. Please retry.',
+          totalBatches,
+          committedBatches,
+          failedBatchIndex: batchIndex,
+          updatedCount,
+          pendingCount,
+        });
       }
-    } catch (err: any) {
-      console.warn('[/api/support/messages/read POST] Firestore note:', err?.message || err);
+    }
+
+    return res.json({ success: true, readAt, updatedCount, totalBatches, committedBatches });
+  }
+
+  for (const [id, msg] of db.supportMessages.entries()) {
+    if (msg.userId === effectiveUserId && msg.sender === targetSender && msg.status !== 'read') {
+      const preservedReadAt =
+        typeof msg.readAt === 'string' && msg.readAt.trim() ? msg.readAt.trim() : readAt;
+      db.supportMessages.set(id, { ...msg, status: 'read', readAt: preservedReadAt });
+      updatedCount += 1;
     }
   }
 
-  res.json({ success: true });
-});
+  return res.json({ success: true, readAt, updatedCount, totalBatches, committedBatches });
+}
+
+app.post('/api/support/messages/read', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleMarkSupportMessagesRead(req, res)
+);
 
 app.use(createGrantRouter());
 

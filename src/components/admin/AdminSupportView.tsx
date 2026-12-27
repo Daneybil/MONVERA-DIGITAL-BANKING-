@@ -43,12 +43,23 @@ import { firestoreSync } from '../../services/firestoreSync';
 import { api } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 
+export interface InitialApplicantSupportContext {
+  userId: string;
+  referenceNumber: string;
+  fullLegalName: string;
+  username?: string | null;
+  requestNonce: number;
+}
+
 interface AdminSupportViewProps {
   customers: (UserProfile & { balanceMetrics?: any })[];
   onSelectCustomer?: (customer: UserProfile & { balanceMetrics?: any }) => void;
   onRefreshData?: () => Promise<void>;
   sharedChatMessages?: ChatMessage[];
   sharedSupportTickets?: NotificationItem[];
+  initialSelectedCustomerId?: string | null;
+  initialApplicantContext?: InitialApplicantSupportContext | null;
+  onConsumeInitialApplicant?: () => void;
 }
 
 export const AdminSupportView: React.FC<AdminSupportViewProps> = ({
@@ -57,8 +68,17 @@ export const AdminSupportView: React.FC<AdminSupportViewProps> = ({
   onRefreshData,
   sharedChatMessages,
   sharedSupportTickets,
+  initialSelectedCustomerId,
+  initialApplicantContext,
+  onConsumeInitialApplicant,
 }) => {
   const { currentUser } = useAuth();
+  const [grantContext, setGrantContext] = useState<{
+    userId: string;
+    referenceNumber: string;
+    fullLegalName: string;
+    username?: string | null;
+  } | null>(null);
 
   // Mode: 'chat' (Real-time WhatsApp / customer chat) or 'tickets' (Compliance notices & tickets)
   const [activeMode, setActiveMode] = useState<'chat' | 'tickets'>('chat');
@@ -304,6 +324,31 @@ export const AdminSupportView: React.FC<AdminSupportViewProps> = ({
       }
     }
 
+    // If navigated directly from Grant Applications for an applicant without existing thread/directory entry, synthesize a virtual thread keyed strictly by exact userId
+    if (grantContext && grantContext.userId && !threadsMap.has(grantContext.userId)) {
+      const foundCustomer = customers.find((c) => c.id === grantContext.userId);
+      threadsMap.set(grantContext.userId, {
+        userId: grantContext.userId,
+        customer: foundCustomer,
+        metadata: {
+          name: grantContext.fullLegalName,
+          email: foundCustomer?.email,
+          accountNumber: foundCustomer?.permanentAccountNumber,
+        },
+        lastMessage: {
+          id: `init_grant_${grantContext.userId}`,
+          userId: grantContext.userId,
+          sender: 'support',
+          senderName: 'Monvera Support Specialist',
+          message: `Grant Reference: ${grantContext.referenceNumber} — ready to message applicant.`,
+          timestamp: new Date().toISOString(),
+          status: 'read',
+        },
+        unreadCount: 0,
+        totalMessages: 0,
+      });
+    }
+
     const threadList = Array.from(threadsMap.values());
 
     // Sort: Unread/pending customer messages first, then by latest timestamp
@@ -312,7 +357,34 @@ export const AdminSupportView: React.FC<AdminSupportViewProps> = ({
       if (b.unreadCount > 0 && a.unreadCount === 0) return 1;
       return new Date(b.lastMessage.timestamp).getTime() - new Date(a.lastMessage.timestamp).getTime();
     });
-  }, [allChatMessages, customers]);
+  }, [allChatMessages, customers, grantContext]);
+
+  // Direct navigation handoff from Grant Applications (matches strictly by exact Firebase UID)
+  useEffect(() => {
+    if (initialApplicantContext?.userId) {
+      setActiveMode('chat');
+      setGrantContext({
+        userId: initialApplicantContext.userId,
+        referenceNumber: initialApplicantContext.referenceNumber,
+        fullLegalName: initialApplicantContext.fullLegalName,
+        username: initialApplicantContext.username ?? null,
+      });
+      setSelectedCustomerId(initialApplicantContext.userId);
+      setChatSearchQuery('');
+      setChatFilter('all');
+      setMobileShowPhoneChat(true);
+      onConsumeInitialApplicant?.();
+      return;
+    }
+    if (initialSelectedCustomerId) {
+      setActiveMode('chat');
+      setSelectedCustomerId(initialSelectedCustomerId);
+      setChatSearchQuery('');
+      setChatFilter('all');
+      setMobileShowPhoneChat(true);
+      onConsumeInitialApplicant?.();
+    }
+  }, [initialApplicantContext?.requestNonce, initialSelectedCustomerId]);
 
   // Set default selected customer if none selected (does NOT auto-mark messages read)
   useEffect(() => {
@@ -373,16 +445,18 @@ export const AdminSupportView: React.FC<AdminSupportViewProps> = ({
     if (resolvedDirectoryCustomer) return resolvedDirectoryCustomer;
     if (!selectedCustomerId) return undefined;
 
-    const fullName = (selectedCustomerThread?.metadata?.name || '').trim();
+    const contextMatch = grantContext && grantContext.userId === selectedCustomerId ? grantContext : null;
+    const fullName = (selectedCustomerThread?.metadata?.name || contextMatch?.fullLegalName || '').trim();
     const nameParts = fullName ? fullName.split(/\s+/) : [];
     const firstName = nameParts[0] || 'Client';
     const lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : `#${selectedCustomerId.slice(-6)}`;
     const email = selectedCustomerThread?.metadata?.email || '';
     const accountNumber = selectedCustomerThread?.metadata?.accountNumber || '';
+    const username = contextMatch?.username || (email ? email.split('@')[0] : selectedCustomerId.slice(0, 12));
 
     return {
       id: selectedCustomerId,
-      username: email ? email.split('@')[0] : selectedCustomerId.slice(0, 12),
+      username,
       email,
       firstName,
       lastName,
@@ -396,7 +470,7 @@ export const AdminSupportView: React.FC<AdminSupportViewProps> = ({
       kycStatus: 'pending',
       createdAt: selectedCustomerThread?.lastMessage.timestamp || new Date().toISOString(),
     };
-  }, [resolvedDirectoryCustomer, selectedCustomerId, selectedCustomerThread]);
+  }, [resolvedDirectoryCustomer, selectedCustomerId, selectedCustomerThread, grantContext]);
 
   // Memoize active customer messages so reference remains stable across renders unless messages change
   const activeCustomerMessages = useMemo(() => {
@@ -489,12 +563,15 @@ export const AdminSupportView: React.FC<AdminSupportViewProps> = ({
     if (adminTypingTimeoutRef.current) clearTimeout(adminTypingTimeoutRef.current);
     firestoreSync.setTypingStatus(selectedCustomerId, false, 'admin').catch(() => {});
 
+    const adminDisplayName =
+      currentUser ? `${currentUser.firstName} ${currentUser.lastName}`.trim() || currentUser.email || 'Monvera Support Specialist' : 'Monvera Support Specialist';
+
     const supportMsg: ChatMessage = {
       id: `msg_admin_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       userId: selectedCustomerId,
       sender: 'support',
-      senderName: 'Specialist',
-      senderRole: 'Specialist',
+      senderName: adminDisplayName,
+      senderRole: 'Support Specialist',
       senderAvatar: currentUser?.avatarUrl || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
       message: text,
       timestamp: new Date().toISOString(),
@@ -525,12 +602,15 @@ export const AdminSupportView: React.FC<AdminSupportViewProps> = ({
         const dataUrl = reader.result as string;
         const isImg = file.type.startsWith('image/');
 
+        const adminDisplayName =
+          currentUser ? `${currentUser.firstName} ${currentUser.lastName}`.trim() || currentUser.email || 'Monvera Support Specialist' : 'Monvera Support Specialist';
+
         const fileMsg: ChatMessage = {
           id: `msg_file_admin_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           userId: selectedCustomerId,
           sender: 'support',
-          senderName: 'Specialist',
-          senderRole: 'Specialist',
+          senderName: adminDisplayName,
+          senderRole: 'Support Specialist',
           senderAvatar: currentUser?.avatarUrl || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
           message: `Official Clearance Document: ${file.name}`,
           timestamp: new Date().toISOString(),
@@ -624,6 +704,7 @@ export const AdminSupportView: React.FC<AdminSupportViewProps> = ({
         userId: targetUserId,
         title: newNoticeTitle.trim(),
         message: newNoticeMessage.trim(),
+        adminAuthorId: currentUser?.id,
         adminAuthorName: adminName,
         adminAuthorRole: 'Private Wealth Concierge',
         severity: newNoticeSeverity,
@@ -1074,6 +1155,34 @@ export const AdminSupportView: React.FC<AdminSupportViewProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Non-sensitive Grant Reference Context Banner (never exposes internal reviewNotes) */}
+                {grantContext && grantContext.userId === selectedCustomerId && (
+                  <div className="mb-3 px-4 py-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-950 flex items-center justify-between gap-3 text-xs shrink-0">
+                    <div className="min-w-0">
+                      <span className="font-black">Grant Applicant Context:</span>{' '}
+                      <span className="font-mono font-bold">{grantContext.referenceNumber}</span>
+                      {' • '}
+                      <span>{grantContext.fullLegalName}</span>
+                      {grantContext.username ? (
+                        <span className="font-mono text-indigo-700"> (@{grantContext.username})</span>
+                      ) : (
+                        <span className="text-indigo-700/80"> (Username unavailable)</span>
+                      )}
+                      <div className="text-[10px] font-mono text-indigo-700/90 mt-0.5 truncate">
+                        UID: {grantContext.userId} • Internal review notes are not attached to messages.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setGrantContext(null)}
+                      className="text-indigo-700 hover:text-indigo-950 p-1 cursor-pointer shrink-0"
+                      title="Dismiss grant reference banner"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
 
                 {/* ========================================================= */}
                 {/* OPTION A: iPHONE 17 PRO MAX WHATSAPP PHONE INTERFACE (DEFAULT) */}

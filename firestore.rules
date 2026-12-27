@@ -166,13 +166,86 @@ service cloud.firestore {
     // Private support thread between the customer and compliance/support administrators.
     match /support_messages/{messageId} {
       allow read: if isAdmin() || (isSignedIn() && resource != null && resource.data.get('userId', '') == request.auth.uid);
-      allow create: if isAdmin() || (isSignedIn() && request.resource.data.get('userId', '') == request.auth.uid);
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        request.resource.data.keys().hasOnly([
+          'id',
+          'userId',
+          'sender',
+          'senderId',
+          'senderRole',
+          'userEmail',
+          'userAccountNumber',
+          'message',
+          'timestamp',
+          'status',
+          'syncedAt',
+          'attachmentUrl',
+          'attachmentType',
+          'attachmentName',
+          'attachmentSize'
+        ]) &&
+        request.resource.data.get('userId', '') == request.auth.uid &&
+        request.resource.data.get('sender', '') == 'user' &&
+        (!('senderRole' in request.resource.data) || request.resource.data.senderRole in ['user', 'USER', 'customer', 'Customer', 'CUSTOMER']) &&
+        (!('senderId' in request.resource.data) || request.resource.data.senderId == request.auth.uid) &&
+        (!('id' in request.resource.data) || request.resource.data.id is string) &&
+        (!('userEmail' in request.resource.data) || (request.resource.data.userEmail is string && request.resource.data.userEmail.lower() == request.auth.token.get('email', '').lower())) &&
+        (!('userAccountNumber' in request.resource.data) || request.resource.data.userAccountNumber is string) &&
+        (!('message' in request.resource.data) || request.resource.data.message is string) &&
+        (!('timestamp' in request.resource.data) || request.resource.data.timestamp is string) &&
+        (!('syncedAt' in request.resource.data) || request.resource.data.syncedAt is string) &&
+        (!('attachmentUrl' in request.resource.data) || request.resource.data.attachmentUrl is string) &&
+        (!('attachmentType' in request.resource.data) || request.resource.data.attachmentType in ['image', 'document']) &&
+        (!('attachmentName' in request.resource.data) || request.resource.data.attachmentName is string) &&
+        (!('attachmentSize' in request.resource.data) || request.resource.data.attachmentSize is number) &&
+        request.resource.data.get('status', 'sent') == 'sent' &&
+        !('senderName' in request.resource.data) &&
+        !('readAt' in request.resource.data) &&
+        !('senderAvatar' in request.resource.data)
+      );
       allow update: if isAdmin() || (
         isSignedIn() &&
+        resource != null &&
         resource.data.get('userId', '') == request.auth.uid &&
-        request.resource.data.get('userId', '') == request.auth.uid
+        request.resource.data.get('userId', '') == request.auth.uid &&
+        (
+          // Legitimate customer read-receipt update on support replies (status='read' & readAt only)
+          (
+            resource.data.get('sender', '') == 'support' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'readAt']) &&
+            request.resource.data.get('status', '') == 'read'
+          ) ||
+          // Customer editing/retrying own user-authored message without modifying immutable sender/account/status metadata or injecting arbitrary keys
+          (
+            resource.data.get('sender', '') == 'user' &&
+            request.resource.data.get('sender', '') == 'user' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'message',
+              'timestamp',
+              'syncedAt',
+              'attachmentUrl',
+              'attachmentType',
+              'attachmentName',
+              'attachmentSize'
+            ]) &&
+            request.resource.data.get('senderRole', null) == resource.data.get('senderRole', null) &&
+            request.resource.data.get('senderName', null) == resource.data.get('senderName', null) &&
+            request.resource.data.get('senderAvatar', null) == resource.data.get('senderAvatar', null) &&
+            request.resource.data.get('senderId', null) == resource.data.get('senderId', null) &&
+            request.resource.data.get('userEmail', null) == resource.data.get('userEmail', null) &&
+            request.resource.data.get('userAccountNumber', null) == resource.data.get('userAccountNumber', null) &&
+            request.resource.data.get('status', null) == resource.data.get('status', null) &&
+            request.resource.data.get('readAt', null) == resource.data.get('readAt', null)
+          )
+        )
       );
-      allow delete: if isAdmin() || (isSignedIn() && resource != null && resource.data.get('userId', '') == request.auth.uid);
+      allow delete: if isAdmin() || (
+        isSignedIn() &&
+        resource != null &&
+        resource.data.get('userId', '') == request.auth.uid &&
+        resource.data.get('sender', '') == 'user'
+      );
     }
 
     match /support_typing/{userId} {

@@ -16,19 +16,34 @@ import {
   Banknote,
   CreditCard,
   History,
+  MessageSquare,
+  Plus,
+  ShieldOff,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { grantApi } from '../../services/grantApi';
 import { useAuth } from '../../context/AuthContext';
 import {
   MONVERA_GRANT_PROGRAMME_CONFIG,
+  type AdminGrantReserveProvisionPayload,
   type GrantAdminSummaryCounts,
   type GrantApplicationAdminView,
   type GrantApplicationStatus,
   type GrantFundingReserveSummary,
+  type GrantReserveLedgerEntry,
 } from '../../types/grant';
+
+export interface GrantApplicantSupportTarget {
+  userId: string;
+  referenceNumber: string;
+  fullLegalName: string;
+  username?: string | null;
+}
 
 interface AdminGrantApplicationsViewProps {
   onRefreshData?: () => void;
+  onMessageApplicant?: (applicant: GrantApplicantSupportTarget) => void;
 }
 
 const STATUS_BADGE: Record<
@@ -81,6 +96,7 @@ function formatDate(iso?: string | null): string {
 
 export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProps> = ({
   onRefreshData,
+  onMessageApplicant,
 }) => {
   const { refreshBalance } = useAuth();
 
@@ -95,6 +111,20 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
     paid: 0,
   });
   const [fundingReserve, setFundingReserve] = useState<GrantFundingReserveSummary | null>(null);
+  const [reserveHistory, setReserveHistory] = useState<GrantReserveLedgerEntry[]>([]);
+  const [showReserveControls, setShowReserveControls] = useState<boolean>(false);
+  const [reserveModalMode, setReserveModalMode] = useState<'DEPOSIT' | 'AUTHORIZE' | 'REVOKE' | null>(null);
+  const [reserveAmountInput, setReserveAmountInput] = useState<string>('');
+  const [reserveSourceInput, setReserveSourceInput] = useState<string>('');
+  const [reserveRefInput, setReserveRefInput] = useState<string>('');
+  const [reserveNotesInput, setReserveNotesInput] = useState<string>('');
+  const [reserveAuthorizeOnDeposit, setReserveAuthorizeOnDeposit] = useState<boolean>(false);
+  const [reserveConfirmAuth, setReserveConfirmAuth] = useState<boolean>(false);
+  const [isReserveSubmitting, setIsReserveSubmitting] = useState<boolean>(false);
+  const [reserveFeedback, setReserveFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -133,6 +163,7 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
         }
       );
       setFundingReserve(res.fundingReserve || null);
+      setReserveHistory(res.reserveHistory || []);
     } catch (err: any) {
       setLoadError(err?.message || 'Unable to retrieve grant applications from server.');
     } finally {
@@ -144,6 +175,106 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
     loadGrantQueue();
   }, []);
 
+  const openReserveModal = (mode: 'DEPOSIT' | 'AUTHORIZE' | 'REVOKE') => {
+    setReserveFeedback(null);
+    setReserveAmountInput('');
+    setReserveSourceInput(fundingReserve?.verifiedFundingSource || '');
+    setReserveRefInput('');
+    setReserveNotesInput('');
+    setReserveAuthorizeOnDeposit(false);
+    setReserveConfirmAuth(false);
+    setReserveModalMode(mode);
+  };
+
+  const handleReserveSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reserveModalMode || isReserveSubmitting) return;
+    setReserveFeedback(null);
+
+    const payload: AdminGrantReserveProvisionPayload = {
+      mode: reserveModalMode,
+      notes: reserveNotesInput.trim() || undefined,
+    };
+
+    if (reserveModalMode === 'DEPOSIT') {
+      const parsedAmount = Number(reserveAmountInput);
+      if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 100_000_000) {
+        setReserveFeedback({
+          type: 'error',
+          message: 'Enter a valid deposit amount between $0.01 and $100,000,000.00 USD.',
+        });
+        return;
+      }
+      if (reserveSourceInput.trim().length < 3) {
+        setReserveFeedback({
+          type: 'error',
+          message: 'Verified funding source name is required (at least 3 characters).',
+        });
+        return;
+      }
+      if (reserveRefInput.trim().length < 3) {
+        setReserveFeedback({
+          type: 'error',
+          message: 'A unique funding reference code is required (at least 3 characters).',
+        });
+        return;
+      }
+      if (reserveAuthorizeOnDeposit && !reserveConfirmAuth) {
+        setReserveFeedback({
+          type: 'error',
+          message: 'Please confirm explicit authorization checkbox to activate reserve disbursement.',
+        });
+        return;
+      }
+      payload.amount = Number(parsedAmount.toFixed(2));
+      payload.verifiedFundingSource = reserveSourceInput.trim();
+      payload.fundingReference = reserveRefInput.trim();
+      payload.authorizeUsage = reserveAuthorizeOnDeposit;
+      payload.confirmExplicitAuthorization = reserveAuthorizeOnDeposit ? reserveConfirmAuth : false;
+    } else if (reserveModalMode === 'AUTHORIZE') {
+      if (!reserveConfirmAuth) {
+        setReserveFeedback({
+          type: 'error',
+          message: 'Please confirm explicit authorization before enabling grant disbursements.',
+        });
+        return;
+      }
+      if (reserveSourceInput.trim().length >= 3) {
+        payload.verifiedFundingSource = reserveSourceInput.trim();
+      }
+      if (reserveRefInput.trim().length >= 3) {
+        payload.fundingReference = reserveRefInput.trim();
+      }
+      payload.confirmExplicitAuthorization = true;
+    }
+
+    setIsReserveSubmitting(true);
+    try {
+      const res = await grantApi.provisionGrantFundingReserve(payload);
+      setActionFeedback({ type: 'success', message: res.message });
+      setReserveModalMode(null);
+      await loadGrantQueue();
+      onRefreshData?.();
+    } catch (err: any) {
+      setReserveFeedback({
+        type: 'error',
+        message: err?.message || 'Unable to update grant funding reserve.',
+      });
+    } finally {
+      setIsReserveSubmitting(false);
+    }
+  };
+
+  const handleMessageApplicant = (app: GrantApplicationAdminView) => {
+    if (!onMessageApplicant) return;
+    onMessageApplicant({
+      userId: app.userId,
+      referenceNumber: app.referenceNumber,
+      fullLegalName: app.fullLegalName,
+      username: app.applicantUsername ?? null,
+    });
+  };
+
   const filteredApplications = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return applications.filter((app) => {
@@ -152,6 +283,8 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
       return (
         app.referenceNumber.toLowerCase().includes(q) ||
         app.fullLegalName.toLowerCase().includes(q) ||
+        (app.applicantUsername || '').toLowerCase().includes(q) ||
+        app.userId.toLowerCase().includes(q) ||
         app.email.toLowerCase().includes(q) ||
         app.phone.toLowerCase().includes(q) ||
         app.country.toLowerCase().includes(q) ||
@@ -289,36 +422,212 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
         </button>
       </div>
 
-      {/* Funding Reserve Safety Banner */}
+      {/* Funding Reserve Safety Banner & Controls */}
       <div
-        className={`p-4 rounded-2xl border-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+        className={`rounded-2xl border-2 text-xs overflow-hidden ${
           fundingReserve?.fundingAuthorized
             ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
             : 'bg-amber-50 border-amber-300 text-amber-950'
         }`}
       >
-        <div className="flex items-start sm:items-center gap-2.5">
-          {fundingReserve?.fundingAuthorized ? (
-            <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0" />
-          ) : (
-            <ShieldAlert className="w-5 h-5 text-amber-700 shrink-0" />
-          )}
-          <div>
-            <div className="font-black">
-              {fundingReserve?.fundingAuthorized
-                ? `Verified Grant Reserve Active (${fundingReserve.verifiedFundingSource})`
-                : 'Grant Funding Reserve Pending Formal Verification ($0.00 Authorized)'}
+        <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-2.5">
+            {fundingReserve?.fundingAuthorized ? (
+              <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0" />
+            ) : (
+              <ShieldAlert className="w-5 h-5 text-amber-700 shrink-0" />
+            )}
+            <div>
+              <div className="font-black">
+                {fundingReserve?.fundingAuthorized
+                  ? `Verified Grant Reserve Active (${fundingReserve.verifiedFundingSource})`
+                  : 'Grant Funding Reserve Pending Formal Verification ($0.00 Authorized)'}
+              </div>
+              <p className="font-medium mt-0.5">
+                {fundingReserve?.fundingAuthorized
+                  ? `Available authorized grant reserve: ${formatUsd(fundingReserve.availableBalance)} USD. Approved disbursements credit customer accounts atomically with idempotency protection.`
+                  : 'Funding protection is active: approving an application records the approved amount and status safely, while balance crediting and Paid status remain locked until verified funding is provisioned.'}
+              </p>
             </div>
-            <p className="font-medium mt-0.5">
-              {fundingReserve?.fundingAuthorized
-                ? `Available authorized grant reserve: ${formatUsd(fundingReserve.availableBalance)} USD. Approved disbursements credit customer accounts atomically with idempotency protection.`
-                : 'Funding protection is active: approving an application records the approved amount and status safely, while balance crediting and Paid status remain locked until verified funding is provisioned.'}
-            </p>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <div className="font-mono font-black text-sm">
+              Reserve: {formatUsd(fundingReserve?.availableBalance ?? 0)}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowReserveControls((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold transition-colors cursor-pointer"
+            >
+              <span>Funding Reserve Controls</span>
+              {showReserveControls ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </button>
           </div>
         </div>
-        <div className="font-mono font-black text-sm shrink-0">
-          Reserve: {formatUsd(fundingReserve?.availableBalance ?? 0)}
-        </div>
+
+        {showReserveControls && (
+          <div className="border-t border-slate-200/80 bg-white p-4 space-y-4 text-slate-900">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-[10px] font-bold uppercase text-slate-500">Available Balance</div>
+                <div className="font-mono font-black text-base text-slate-950 mt-0.5">
+                  {formatUsd(fundingReserve?.availableBalance ?? 0)}
+                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">
+                  Status:{' '}
+                  <strong className={fundingReserve?.fundingAuthorized ? 'text-emerald-700' : 'text-amber-700'}>
+                    {fundingReserve?.fundingAuthorized ? 'AUTHORIZED' : 'NOT AUTHORIZED'}
+                  </strong>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-[10px] font-bold uppercase text-slate-500">Verified Source</div>
+                <div className="font-bold text-slate-900 mt-0.5 truncate" title={fundingReserve?.verifiedFundingSource || ''}>
+                  {fundingReserve?.verifiedFundingSource || 'Not provisioned'}
+                </div>
+                <div className="text-[10px] font-mono text-slate-500 mt-0.5 truncate">
+                  Ref: {fundingReserve?.latestFundingReference || '—'}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-[10px] font-bold uppercase text-slate-500">Cumulative Totals</div>
+                <div className="font-mono font-bold text-emerald-700 mt-0.5">
+                  In: {formatUsd(fundingReserve?.totalDeposited ?? 0)}
+                </div>
+                <div className="font-mono font-bold text-slate-700 mt-0.5">
+                  Out: {formatUsd(fundingReserve?.totalDisbursed ?? 0)}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-[10px] font-bold uppercase text-slate-500">Authorization Audit</div>
+                {fundingReserve?.fundingAuthorized ? (
+                  <>
+                    <div className="text-[11px] font-bold text-emerald-800 mt-0.5 truncate">
+                      {fundingReserve.authorizedByEmail || fundingReserve.authorizedByUid || 'Authorized Admin'}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                      {formatDate(fundingReserve.authorizedAt)}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="text-[11px] font-bold text-amber-800 mt-0.5 truncate">
+                      {fundingReserve?.revokedAt
+                        ? `Revoked by ${fundingReserve.revokedByEmail || fundingReserve.revokedByUid || 'Admin'}`
+                        : 'Pending explicit authorization'}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                      {formatDate(fundingReserve?.revokedAt || fundingReserve?.updatedAt)}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => openReserveModal('DEPOSIT')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Record Funding Deposit</span>
+              </button>
+
+              {!fundingReserve?.fundingAuthorized && (
+                <button
+                  type="button"
+                  disabled={!fundingReserve || (fundingReserve.availableBalance ?? 0) <= 0}
+                  onClick={() => openReserveModal('AUTHORIZE')}
+                  title={
+                    !fundingReserve || (fundingReserve.availableBalance ?? 0) <= 0
+                      ? 'Record a verified funding deposit before authorizing disbursements.'
+                      : 'Authorize verified reserve for approved grant disbursements.'
+                  }
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-bold cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Authorize Reserve</span>
+                </button>
+              )}
+
+              {fundingReserve?.fundingAuthorized && (
+                <button
+                  type="button"
+                  onClick={() => openReserveModal('REVOKE')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                >
+                  <ShieldOff className="w-3.5 h-3.5" />
+                  <span>Revoke Authorization</span>
+                </button>
+              )}
+            </div>
+
+            {/* Append-Only Reserve Ledger History */}
+            <div className="space-y-2 pt-2 border-t border-slate-100">
+              <div className="flex items-center gap-1.5 text-[11px] font-black uppercase text-slate-700">
+                <History className="w-3.5 h-3.5 text-slate-500" />
+                <span>Reserve Ledger &amp; Authorization History</span>
+              </div>
+              {reserveHistory.length === 0 ? (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-500 font-medium">
+                  No reserve ledger entries have been recorded yet.
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-slate-200">
+                  <table className="w-full text-left border-collapse text-[11px]">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 font-mono uppercase text-[10px] text-slate-600">
+                        <th className="py-2 px-3">Action</th>
+                        <th className="py-2 px-3">Amount</th>
+                        <th className="py-2 px-3">Balance After</th>
+                        <th className="py-2 px-3">Source / Ref</th>
+                        <th className="py-2 px-3">Actor</th>
+                        <th className="py-2 px-3">Timestamp</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {reserveHistory.map((entry) => (
+                        <tr key={entry.id} className="hover:bg-slate-50/70">
+                          <td className="py-2 px-3 font-mono font-bold text-slate-900">{entry.action}</td>
+                          <td
+                            className={`py-2 px-3 font-mono font-bold ${
+                              entry.amount > 0
+                                ? 'text-emerald-700'
+                                : entry.amount < 0
+                                ? 'text-rose-700'
+                                : 'text-slate-600'
+                            }`}
+                          >
+                            {entry.amount > 0 ? `+${formatUsd(entry.amount)}` : entry.amount < 0 ? `-${formatUsd(Math.abs(entry.amount))}` : '—'}
+                          </td>
+                          <td className="py-2 px-3 font-mono text-slate-800">{formatUsd(entry.balanceAfter)}</td>
+                          <td className="py-2 px-3 text-slate-700">
+                            <div>{entry.fundingSource || '—'}</div>
+                            {entry.fundingReference && (
+                              <div className="font-mono text-[10px] text-slate-500">{entry.fundingReference}</div>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-slate-600">{entry.actorEmail || entry.actorUid}</td>
+                          <td className="py-2 px-3 font-mono text-slate-500 whitespace-nowrap">
+                            {formatDate(entry.timestamp)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Summary Counters */}
@@ -459,8 +768,12 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
 
                       <td className="py-4 px-4 align-top">
                         <div className="font-bold text-slate-950">{app.fullLegalName}</div>
+                        <div className="text-[11px] font-mono text-slate-600">
+                          {app.applicantUsername ? `@${app.applicantUsername}` : 'Username unavailable'}
+                        </div>
                         <div className="text-[11px] text-slate-600">{app.email}</div>
                         <div className="text-[11px] text-slate-500">{app.phone}</div>
+                        <div className="text-[10px] font-mono text-slate-400 mt-0.5">UID: {app.userId}</div>
                       </td>
 
                       <td className="py-4 px-4 align-top">
@@ -514,6 +827,17 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
                             <Eye className="w-3.5 h-3.5" />
                             <span>Inspect</span>
                           </button>
+
+                          {onMessageApplicant && (
+                            <button
+                              type="button"
+                              onClick={() => handleMessageApplicant(app)}
+                              className="px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5" />
+                              <span>Message Applicant</span>
+                            </button>
+                          )}
 
                           {app.status === 'PENDING_REVIEW' && (
                             <button
@@ -585,16 +909,38 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
                 </div>
                 <h3 className="text-xl font-black text-slate-950">{inspectApp.referenceNumber}</h3>
                 <div className="text-xs text-slate-600 font-medium mt-0.5">
-                  {inspectApp.fullLegalName} • {inspectApp.country}
+                  {inspectApp.fullLegalName} •{' '}
+                  <span className="font-mono">
+                    {inspectApp.applicantUsername ? `@${inspectApp.applicantUsername}` : 'Username unavailable'}
+                  </span>{' '}
+                  • {inspectApp.country}
+                </div>
+                <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                  Firebase UID: {inspectApp.userId}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setInspectApp(null)}
-                className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2">
+                {onMessageApplicant && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleMessageApplicant(inspectApp);
+                      setInspectApp(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>Message Applicant</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setInspectApp(null)}
+                  className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
@@ -605,6 +951,9 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
                 <div className="text-slate-700">{inspectApp.residentialAddress}</div>
                 <div className="font-mono text-slate-600">
                   Account Ref: {inspectApp.permanentAccountNumber}
+                </div>
+                <div className="font-mono text-slate-600">
+                  Username: {inspectApp.applicantUsername ? `@${inspectApp.applicantUsername}` : 'Username unavailable'}
                 </div>
               </div>
 
@@ -806,6 +1155,208 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
                 }`}
               >
                 {isSubmitting ? 'Processing...' : 'Confirm Decision'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Funding Reserve Provision / Authorization / Revocation Modal */}
+      {reserveModalMode && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs">
+          <form
+            onSubmit={handleReserveSubmit}
+            className="bg-white rounded-3xl border border-slate-300 shadow-2xl max-w-lg w-full p-6 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-lg font-black text-slate-950">
+                  {reserveModalMode === 'DEPOSIT' && 'Record Verified Funding Deposit'}
+                  {reserveModalMode === 'AUTHORIZE' && 'Authorize Grant Funding Reserve'}
+                  {reserveModalMode === 'REVOKE' && 'Revoke Grant Reserve Authorization'}
+                </h3>
+                <p className="text-xs text-slate-600 font-medium">
+                  Current Reserve Balance: {formatUsd(fundingReserve?.availableBalance ?? 0)} USD • Status:{' '}
+                  {fundingReserve?.fundingAuthorized ? 'AUTHORIZED' : 'NOT AUTHORIZED'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReserveModalMode(null)}
+                className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {reserveModalMode === 'DEPOSIT' && (
+              <>
+                <div className="space-y-1">
+                  <label htmlFor="reserve-deposit-amount" className="block text-xs font-bold text-slate-800">
+                    Verified Deposit Amount (USD) <span className="text-rose-600">*</span>
+                  </label>
+                  <input
+                    id="reserve-deposit-amount"
+                    type="number"
+                    min="0.01"
+                    max="100000000"
+                    step="0.01"
+                    required
+                    value={reserveAmountInput}
+                    onChange={(e) => setReserveAmountInput(e.target.value)}
+                    placeholder="e.g. 25000.00"
+                    className="w-full px-4 py-2 rounded-xl border border-slate-300 font-mono font-bold text-sm text-slate-950"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="reserve-source-name" className="block text-xs font-bold text-slate-800">
+                    Verified Funding Source <span className="text-rose-600">*</span>
+                  </label>
+                  <input
+                    id="reserve-source-name"
+                    type="text"
+                    required
+                    minLength={3}
+                    maxLength={160}
+                    value={reserveSourceInput}
+                    onChange={(e) => setReserveSourceInput(e.target.value)}
+                    placeholder="e.g. Monvera Treasury Reserve Account"
+                    className="w-full px-4 py-2 rounded-xl border border-slate-300 text-xs font-medium text-slate-950"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="reserve-funding-ref" className="block text-xs font-bold text-slate-800">
+                    Unique Funding Reference <span className="text-rose-600">*</span>
+                  </label>
+                  <input
+                    id="reserve-funding-ref"
+                    type="text"
+                    required
+                    minLength={3}
+                    maxLength={100}
+                    value={reserveRefInput}
+                    onChange={(e) => setReserveRefInput(e.target.value)}
+                    placeholder="e.g. TR-GRANT-2026-0001"
+                    className="w-full px-4 py-2 rounded-xl border border-slate-300 font-mono text-xs text-slate-950"
+                  />
+                </div>
+
+                <label className="flex items-start gap-2 text-xs text-slate-700 font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={reserveAuthorizeOnDeposit}
+                    onChange={(e) => {
+                      setReserveAuthorizeOnDeposit(e.target.checked);
+                      if (!e.target.checked) setReserveConfirmAuth(false);
+                    }}
+                    className="mt-0.5"
+                  />
+                  <span>Also authorize this reserve for approved grant disbursements immediately</span>
+                </label>
+
+                {reserveAuthorizeOnDeposit && (
+                  <label className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 border border-amber-300 text-[11px] text-amber-950 font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={reserveConfirmAuth}
+                      onChange={(e) => setReserveConfirmAuth(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      I confirm these funds are verified and explicitly authorize atomic disbursements for approved grant applications up to the available reserve balance.
+                    </span>
+                  </label>
+                )}
+              </>
+            )}
+
+            {reserveModalMode === 'AUTHORIZE' && (
+              <>
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950">
+                  Authorizing activates automatic atomic disbursement for approved grant applications using the existing balance of{' '}
+                  <strong>{formatUsd(fundingReserve?.availableBalance ?? 0)} USD</strong>.
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="reserve-auth-source" className="block text-xs font-bold text-slate-800">
+                    Verified Funding Source (optional update)
+                  </label>
+                  <input
+                    id="reserve-auth-source"
+                    type="text"
+                    value={reserveSourceInput}
+                    onChange={(e) => setReserveSourceInput(e.target.value)}
+                    className="w-full px-4 py-2 rounded-xl border border-slate-300 text-xs text-slate-950"
+                  />
+                </div>
+                <label className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 border border-amber-300 text-[11px] text-amber-950 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={reserveConfirmAuth}
+                    onChange={(e) => setReserveConfirmAuth(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    I explicitly authorize the Monvera Grant Funding Reserve for verified customer grant disbursements.
+                  </span>
+                </label>
+              </>
+            )}
+
+            {reserveModalMode === 'REVOKE' && (
+              <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-950 font-medium">
+                Revoking authorization immediately halts new grant balance disbursements while preserving the recorded reserve balance of{' '}
+                <strong>{formatUsd(fundingReserve?.availableBalance ?? 0)} USD</strong> and all audit history.
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <label htmlFor="reserve-notes" className="block text-xs font-bold text-slate-800">
+                Audit Notes (Optional)
+              </label>
+              <textarea
+                id="reserve-notes"
+                rows={2}
+                value={reserveNotesInput}
+                onChange={(e) => setReserveNotesInput(e.target.value)}
+                placeholder="Treasury memo or settlement verification details..."
+                className="w-full px-4 py-2 rounded-xl border border-slate-300 text-xs text-slate-900"
+              />
+            </div>
+
+            {reserveFeedback?.type === 'error' && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold">
+                {reserveFeedback.message}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setReserveModalMode(null)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isReserveSubmitting}
+                className={`px-5 py-2.5 rounded-xl text-xs font-black text-white cursor-pointer disabled:opacity-60 ${
+                  reserveModalMode === 'REVOKE'
+                    ? 'bg-rose-600 hover:bg-rose-700'
+                    : reserveModalMode === 'AUTHORIZE'
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : 'bg-slate-900 hover:bg-slate-800'
+                }`}
+              >
+                {isReserveSubmitting
+                  ? 'Saving...'
+                  : reserveModalMode === 'DEPOSIT'
+                  ? 'Record Deposit'
+                  : reserveModalMode === 'AUTHORIZE'
+                  ? 'Confirm Authorization'
+                  : 'Confirm Revocation'}
               </button>
             </div>
           </form>

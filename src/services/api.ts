@@ -2879,6 +2879,9 @@ export const api = {
   async getAdminCustomers(): Promise<{
     success: boolean;
     customers?: (UserProfile & { balanceMetrics: BalanceMetrics })[];
+    orphanedProfiles?: (UserProfile & { balanceMetrics?: BalanceMetrics; accountClassification?: string; registrationTimestampMs?: number })[];
+    authCrossCheckAvailable?: boolean;
+    authCrossCheckWarning?: string | null;
     error?: string;
     errorCode?: string;
   }> {
@@ -2887,6 +2890,9 @@ export const api = {
       const parsed = await parseJsonResponse<{
         success?: boolean;
         customers?: (UserProfile & { balanceMetrics: BalanceMetrics })[];
+        orphanedProfiles?: (UserProfile & { balanceMetrics?: BalanceMetrics; accountClassification?: string; registrationTimestampMs?: number })[];
+        authCrossCheckAvailable?: boolean;
+        authCrossCheckWarning?: string | null;
         error?: string;
         errorCode?: string;
       }>(res, {
@@ -2905,6 +2911,9 @@ export const api = {
       return {
         success: true,
         customers: parsed.customers,
+        orphanedProfiles: Array.isArray(parsed.orphanedProfiles) ? parsed.orphanedProfiles : [],
+        authCrossCheckAvailable: parsed.authCrossCheckAvailable,
+        authCrossCheckWarning: parsed.authCrossCheckWarning ?? null,
       };
     } catch (err: any) {
       console.error('[getAdminCustomers] Network error:', err);

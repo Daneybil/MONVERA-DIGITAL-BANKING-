@@ -351,6 +351,9 @@ export const AdminDashboard: React.FC = () => {
   const [activeTab, setActiveTab] = useState<string>('overview');
   const [metrics, setMetrics] = useState<AdminSystemOverview | null>(null);
   const [customers, setCustomers] = useState<(UserProfile & { balanceMetrics?: any })[]>([]);
+  const [orphanedProfiles, setOrphanedProfiles] = useState<(UserProfile & { balanceMetrics?: any; accountClassification?: string; registrationTimestampMs?: number })[]>([]);
+  const [authCrossCheckAvailable, setAuthCrossCheckAvailable] = useState<boolean | undefined>(undefined);
+  const [authCrossCheckWarning, setAuthCrossCheckWarning] = useState<string | null>(null);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [supportTickets, setSupportTickets] = useState<any[]>([]);
   const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
@@ -362,6 +365,13 @@ export const AdminDashboard: React.FC = () => {
   const [pendingBankAppsCount, setPendingBankAppsCount] = useState<number>(0);
   const [pendingBankVerificationsCount, setPendingBankVerificationsCount] = useState<number>(0);
   const [pendingGrantsCount, setPendingGrantsCount] = useState<number>(0);
+  const [pendingSupportApplicant, setPendingSupportApplicant] = useState<{
+    userId: string;
+    referenceNumber: string;
+    fullLegalName: string;
+    username?: string | null;
+    requestNonce: number;
+  } | null>(null);
   const [cardActivationsLoadError, setCardActivationsLoadError] = useState<string | null>(null);
   const [bankAppsLoadError, setBankAppsLoadError] = useState<string | null>(null);
   const [bankVerificationsLoadError, setBankVerificationsLoadError] = useState<string | null>(null);
@@ -506,19 +516,37 @@ export const AdminDashboard: React.FC = () => {
     };
   }, [firebaseUid, currentUser?.id, isAuthLoading, verifyAttempt]);
 
-  // Helper to merge Firestore users and server customers seamlessly without duplicate accounts
+  const parseAuthCreatedAtMs = (u: any): number => {
+    if (typeof u?.authCreatedAt === 'string' && u.authCreatedAt.trim()) {
+      const parsedAuth = Date.parse(u.authCreatedAt.trim());
+      if (Number.isFinite(parsedAuth) && parsedAuth > 0) return parsedAuth;
+    }
+    return 0;
+  };
+
+  const resolveCustomerRegistrationMs = (u: any): number => {
+    const authMs = parseAuthCreatedAtMs(u);
+    if (authMs > 0) return authMs;
+    const numericMs = Number(u?.registrationTimestampMs);
+    if (Number.isFinite(numericMs) && numericMs > 0) return numericMs;
+    if (typeof u?.createdAt === 'string' && u.createdAt.trim()) {
+      const parsedCreated = Date.parse(u.createdAt.trim());
+      if (Number.isFinite(parsedCreated) && parsedCreated > 0) return parsedCreated;
+    }
+    return 0;
+  };
+
+  // Helper to deduplicate authoritative server/Firestore customer records strictly by Firebase UID and sort newest-first
   const mergeCustomers = (
-    firestoreUsers: (UserProfile & { balanceMetrics?: any })[],
-    serverUsers: (UserProfile & { balanceMetrics?: any })[],
+    firestoreUsers: (UserProfile & { balanceMetrics?: any; registrationTimestampMs?: number; authCreatedAt?: string | null; accountClassification?: string })[],
+    serverUsers: (UserProfile & { balanceMetrics?: any; registrationTimestampMs?: number; authCreatedAt?: string | null; accountClassification?: string })[],
     loggedInUser?: UserProfile | null
   ): (UserProfile & { balanceMetrics?: any })[] => {
-    const userMap = new Map<string, UserProfile & { balanceMetrics?: any }>();
-    const seenAccountNums = new Set<string>();
-
+    const userMap = new Map<string, UserProfile & { balanceMetrics?: any; registrationTimestampMs?: number; authCreatedAt?: string | null; accountClassification?: string }>();
     const frozenRaw = typeof window !== 'undefined' ? localStorage.getItem('monvera_frozen_accounts') : null;
     const frozenIds = new Set<string>(frozenRaw ? JSON.parse(frozenRaw) : []);
+    const loggedInAdminUid = loggedInUser?.id || '';
 
-    // Ensure customer balances mirror the exact authoritative Stage 7 checking/savings resolution
     const resolveCustomerBalances = (
       _userId: string,
       _accNum?: string,
@@ -529,10 +557,14 @@ export const AdminDashboard: React.FC = () => {
 
     const firestoreCustomerIds = new Set<string>();
 
-    const registerCustomer = (u: UserProfile & { balanceMetrics?: any }, source: 'firestore' | 'local' | 'auth' | 'server') => {
+    const registerCustomer = (
+      u: UserProfile & { balanceMetrics?: any; registrationTimestampMs?: number; authCreatedAt?: string | null; accountClassification?: string },
+      source: 'firestore' | 'server'
+    ) => {
       if (!u || !u.id) return;
-      // Admin is executive staff; customers table displays banking clients
-      if (u.id === 'usr_admin' || u.role === 'super_admin') return;
+      // Exclude executive staff, administrators, and the currently logged-in administrator
+      if (u.id === 'usr_admin' || u.role === 'admin' || u.role === 'super_admin') return;
+      if (loggedInAdminUid && u.id === loggedInAdminUid) return;
       if (isNonExistentAccount(u)) return;
 
       if (source === 'firestore') {
@@ -542,156 +574,81 @@ export const AdminDashboard: React.FC = () => {
       const emailKey = (u.email || '').toLowerCase().trim();
       const accKey = (u.permanentAccountNumber || '').replace(/[-\s]/g, '');
       const shouldBeFrozen = frozenIds.has(u.id) || (emailKey && frozenIds.has(emailKey)) || u.status === 'frozen';
-      if (shouldBeFrozen) {
-        u.status = 'frozen';
-      }
+      const normalizedRecord = shouldBeFrozen ? { ...u, status: 'frozen' as UserStatus } : { ...u };
 
-      // Check if already in map by ID
-      if (userMap.has(u.id)) {
-        const existing = userMap.get(u.id)!;
-        const isExistingFirestore = firestoreCustomerIds.has(u.id);
+      // Consolidate duplicate representations strictly by Firebase UID
+      if (userMap.has(normalizedRecord.id)) {
+        const existing = userMap.get(normalizedRecord.id)!;
+        const isExistingFirestore = firestoreCustomerIds.has(normalizedRecord.id);
         const isIncomingFirestore = source === 'firestore';
+        const base = isIncomingFirestore ? existing : normalizedRecord;
+        const top = isIncomingFirestore ? normalizedRecord : existing;
 
-        // Authoritative KYC resolution: Firestore is the single source of truth (KYC FIX #1, #2)
+        // Firebase Auth creationTime is authoritative; never allow a newer Firestore createdAt to override it
+        const existingAuthMs = parseAuthCreatedAtMs(existing);
+        const incomingAuthMs = parseAuthCreatedAtMs(normalizedRecord);
+        const effectiveAuthCreatedAt =
+          existingAuthMs > 0
+            ? existing.authCreatedAt
+            : incomingAuthMs > 0
+              ? normalizedRecord.authCreatedAt
+              : null;
+        const effectiveRegMs =
+          existingAuthMs > 0
+            ? existingAuthMs
+            : incomingAuthMs > 0
+              ? incomingAuthMs
+              : (resolveCustomerRegistrationMs(existing) || resolveCustomerRegistrationMs(normalizedRecord));
+
         let effectiveKycStatus: KycStatus = 'unverified';
         if (isIncomingFirestore) {
-          effectiveKycStatus = u.kycStatus || 'unverified';
+          effectiveKycStatus = normalizedRecord.kycStatus || 'unverified';
         } else if (isExistingFirestore) {
           effectiveKycStatus = existing.kycStatus || 'unverified';
-        } else if (existing.kycStatus === 'verified' || u.kycStatus === 'verified') {
-          effectiveKycStatus = 'verified';
         } else {
-          effectiveKycStatus = u.kycStatus || existing.kycStatus || 'unverified';
+          effectiveKycStatus = normalizedRecord.kycStatus || existing.kycStatus || 'unverified';
         }
 
-        const authoritative = isExistingFirestore ? existing : (isIncomingFirestore ? u : null);
-        const secondary = isExistingFirestore ? u : (isIncomingFirestore ? existing : null);
-
-        // Precedence: Authoritative Firestore record takes absolute precedence over local or server memory
-        const base = secondary || existing;
-        const top = authoritative || u;
-
-        const mergedObj = {
+        userMap.set(normalizedRecord.id, {
           ...base,
           ...top,
-          status: ((shouldBeFrozen || existing.status === 'frozen' || u.status === 'frozen') ? 'frozen' : (top.status || base.status || 'active')) as UserStatus,
+          status: (shouldBeFrozen || existing.status === 'frozen' || normalizedRecord.status === 'frozen'
+            ? 'frozen'
+            : (top.status || base.status || 'active')) as UserStatus,
           kycStatus: effectiveKycStatus,
-          kycVerifiedAt: (effectiveKycStatus === 'verified')
-            ? (top.kycVerifiedAt || base.kycVerifiedAt || new Date().toISOString())
-            : (top.kycVerifiedAt || base.kycVerifiedAt),
-          kycFullName: top.kycFullName || base.kycFullName || `${top.firstName || base.firstName || ''} ${top.lastName || base.lastName || ''}`.trim(),
-          kycFirstName: top.kycFirstName || base.kycFirstName || top.firstName || base.firstName,
-          kycLastName: top.kycLastName || base.kycLastName || top.lastName || base.lastName,
-          firstName: top.firstName || base.firstName,
-          lastName: top.lastName || base.lastName,
-          fullName: top.fullName || base.fullName || `${top.firstName || base.firstName || ''} ${top.lastName || base.lastName || ''}`.trim(),
-          kycDocumentImage: top.kycDocumentImage || base.kycDocumentImage,
-          kycDocumentBackImage: top.kycDocumentBackImage || base.kycDocumentBackImage,
-          kycProofOfAddressImage: top.kycProofOfAddressImage || base.kycProofOfAddressImage,
-          kycLiveSelfieImage: top.kycLiveSelfieImage || base.kycLiveSelfieImage,
-          kycSsn: top.kycSsn || base.kycSsn,
-          kycSsnImage: top.kycSsnImage || base.kycSsnImage,
-          kycDocumentNumber: top.kycDocumentNumber || base.kycDocumentNumber,
-          kycDocumentType: top.kycDocumentType || base.kycDocumentType,
-          kycItemReviews: top.kycItemReviews || base.kycItemReviews,
-          kycRejectionReason: top.kycRejectionReason !== undefined ? top.kycRejectionReason : base.kycRejectionReason,
-          balanceMetrics: resolveCustomerBalances(u.id, accKey, top.balanceMetrics || base.balanceMetrics),
-        };
-        userMap.set(u.id, mergedObj);
+          registrationTimestampMs: effectiveRegMs,
+          authCreatedAt: effectiveAuthCreatedAt,
+          accountClassification: normalizedRecord.accountClassification || existing.accountClassification,
+          balanceMetrics: resolveCustomerBalances(normalizedRecord.id, accKey, top.balanceMetrics || base.balanceMetrics),
+        });
         return;
       }
 
-      // Check if already in map by unique permanent account number (if non-default)
-      if (accKey && accKey !== '1000000000' && accKey !== '1000000001' && seenAccountNums.has(accKey)) {
-        for (const [id, ex] of userMap.entries()) {
-          const exAcc = (ex.permanentAccountNumber || '').replace(/[-\s]/g, '');
-          if (exAcc && exAcc === accKey) {
-            const isExFirestore = firestoreCustomerIds.has(id);
-            const resolvedKyc = (isExFirestore ? ex.kycStatus : (ex.kycStatus === 'verified' || u.kycStatus === 'verified' ? 'verified' : (u.kycStatus || ex.kycStatus || 'unverified'))) as KycStatus;
-            const topAcc = isExFirestore ? ex : u;
-            const baseAcc = isExFirestore ? u : ex;
-            userMap.set(id, {
-              ...baseAcc,
-              ...topAcc,
-              kycStatus: resolvedKyc,
-              kycVerifiedAt: resolvedKyc === 'verified' ? (ex.kycVerifiedAt || u.kycVerifiedAt) : undefined,
-              kycSubmittedAt: topAcc.kycSubmittedAt || baseAcc.kycSubmittedAt,
-              kycFullName: topAcc.kycFullName || baseAcc.kycFullName,
-              kycFirstName: topAcc.kycFirstName || baseAcc.kycFirstName,
-              kycLastName: topAcc.kycLastName || baseAcc.kycLastName,
-              firstName: topAcc.firstName || baseAcc.firstName,
-              lastName: topAcc.lastName || baseAcc.lastName,
-              fullName: topAcc.fullName || baseAcc.fullName,
-              kycStreetAddress: topAcc.kycStreetAddress || baseAcc.kycStreetAddress || topAcc.streetAddress || baseAcc.streetAddress,
-              streetAddress: topAcc.streetAddress || topAcc.kycStreetAddress || baseAcc.streetAddress || baseAcc.kycStreetAddress,
-              address: topAcc.streetAddress || topAcc.kycStreetAddress || baseAcc.streetAddress || baseAcc.kycStreetAddress,
-              kycDateOfBirth: topAcc.kycDateOfBirth || baseAcc.kycDateOfBirth,
-              dateOfBirth: topAcc.dateOfBirth || baseAcc.dateOfBirth || topAcc.kycDateOfBirth || baseAcc.kycDateOfBirth,
-              kycCountry: topAcc.kycCountry || baseAcc.kycCountry,
-              country: topAcc.country || baseAcc.country || topAcc.kycCountry || baseAcc.kycCountry,
-              kycPhone: topAcc.kycPhone || baseAcc.kycPhone,
-              phone: topAcc.phone || baseAcc.phone || topAcc.kycPhone || baseAcc.kycPhone,
-              kycDocumentType: topAcc.kycDocumentType || baseAcc.kycDocumentType,
-              kycDocumentNumber: topAcc.kycDocumentNumber || baseAcc.kycDocumentNumber,
-              kycProofOfAddressType: topAcc.kycProofOfAddressType || baseAcc.kycProofOfAddressType,
-              kycDocumentImage: u.kycDocumentImage || ex.kycDocumentImage,
-              kycDocumentBackImage: u.kycDocumentBackImage || ex.kycDocumentBackImage,
-              kycProofOfAddressImage: u.kycProofOfAddressImage || ex.kycProofOfAddressImage,
-              kycLiveSelfieImage: u.kycLiveSelfieImage || ex.kycLiveSelfieImage,
-              kycSsn: u.kycSsn || ex.kycSsn,
-              kycSsnImage: u.kycSsnImage || ex.kycSsnImage,
-              balanceMetrics: resolveCustomerBalances(id, accKey, topAcc.balanceMetrics || baseAcc.balanceMetrics),
-            });
-            return;
-          }
-        }
-      }
-
-
-      // Add as distinct customer account (never deduplicate by email so all registered accounts are visible)
-      u.balanceMetrics = resolveCustomerBalances(u.id, accKey, u.balanceMetrics);
-      userMap.set(u.id, u);
-      if (accKey) seenAccountNums.add(accKey);
-      // NOTE: No stale write-backs to Firestore from merge process (KYC FIX #2)
+      const registrationTimestampMs = resolveCustomerRegistrationMs(normalizedRecord);
+      userMap.set(normalizedRecord.id, {
+        ...normalizedRecord,
+        registrationTimestampMs,
+        balanceMetrics: resolveCustomerBalances(normalizedRecord.id, accKey, normalizedRecord.balanceMetrics),
+      });
     };
 
-    // 1. First add real users from Firestore (authoritative cloud database)
-    for (const fsUser of firestoreUsers) {
-      if (!isNonExistentAccount(fsUser)) {
-        registerCustomer(fsUser, 'firestore');
-      }
-    }
-
-    // 2. Read local persistent accounts directory from localStorage (only verified real accounts)
-    try {
-      const localDirRaw = typeof window !== 'undefined' ? localStorage.getItem('monvera_accounts_directory') : null;
-      if (localDirRaw) {
-        const localList: UserProfile[] = JSON.parse(localDirRaw);
-        for (const lu of localList) {
-          if (!isNonExistentAccount(lu)) {
-            registerCustomer(lu, 'local');
-          }
-        }
-      }
-    } catch {}
-
-    // 3. Include currently logged-in user if available and is a customer
-    if (loggedInUser && loggedInUser.id && loggedInUser.id !== 'usr_admin' && loggedInUser.role !== 'super_admin') {
-      registerCustomer(
-        {
-          ...loggedInUser,
-          balanceMetrics: currentAuthBalanceMetrics || (loggedInUser as any).balanceMetrics,
-        },
-        'auth'
-      );
-    }
-
-    // 4. Include server users if any
+    // 1. Authoritative server records (cross-checked against Firebase Auth)
     for (const sUser of serverUsers) {
       registerCustomer(sUser, 'server');
     }
 
-    return Array.from(userMap.values());
+    // 2. Authoritative Firestore records (only if explicitly supplied)
+    for (const fsUser of firestoreUsers) {
+      registerCustomer(fsUser, 'firestore');
+    }
+
+    // Do NOT read localStorage['monvera_accounts_directory'] and do NOT inject loggedInUser into the customer directory.
+    // Sort strictly newest-first with deterministic UID tie-breaker.
+    return Array.from(userMap.values()).sort(
+      (a, b) =>
+        resolveCustomerRegistrationMs(b) - resolveCustomerRegistrationMs(a) ||
+        String(a.id || '').localeCompare(String(b.id || ''))
+    );
   };
 
   const loadAllAdminData = async () => {
@@ -706,6 +663,9 @@ export const AdminDashboard: React.FC = () => {
         api.getAdminCustomers().catch((err: any) => ({
           success: false,
           customers: undefined,
+          orphanedProfiles: undefined,
+          authCrossCheckAvailable: undefined,
+          authCrossCheckWarning: undefined,
           error: err?.message || 'Network error retrieving customer directory.',
         })),
         api.getTransactions().catch((err: any) => ({
@@ -745,6 +705,13 @@ export const AdminDashboard: React.FC = () => {
       if (custRes?.success && Array.isArray(custRes.customers)) {
         mergedCustomers = mergeCustomers([], custRes.customers, currentUser);
         setCustomers(mergedCustomers);
+        setOrphanedProfiles(Array.isArray(custRes.orphanedProfiles) ? custRes.orphanedProfiles : []);
+        setAuthCrossCheckAvailable(custRes.authCrossCheckAvailable);
+        setAuthCrossCheckWarning(
+          custRes.authCrossCheckAvailable === false
+            ? (custRes.authCrossCheckWarning || 'Firebase Authentication cross-check could not be completed. Displayed customer profiles may be unverified.')
+            : null
+        );
         setCustomersLoadError(null);
       } else {
         setCustomersLoadError(custRes?.error || 'Unable to load customer directory from database.');
@@ -1681,6 +1648,9 @@ export const AdminDashboard: React.FC = () => {
         {activeTab === 'customers' && (
           <AdminCustomersView
             customers={customers}
+            orphanedProfiles={orphanedProfiles}
+            authCrossCheckAvailable={authCrossCheckAvailable}
+            authCrossCheckWarning={authCrossCheckWarning}
             onSelectCustomer={(cust) => setSelectedCustomer(cust)}
             onToggleStatus={handleToggleFreezeUser}
             onRefreshData={loadAllAdminData}
@@ -1705,6 +1675,9 @@ export const AdminDashboard: React.FC = () => {
             onRefreshData={loadAllAdminData}
             sharedChatMessages={adminChatMessages}
             sharedSupportTickets={supportTickets}
+            initialSelectedCustomerId={pendingSupportApplicant?.userId || null}
+            initialApplicantContext={pendingSupportApplicant}
+            onConsumeInitialApplicant={() => setPendingSupportApplicant(null)}
           />
         )}
 
@@ -1782,7 +1755,16 @@ export const AdminDashboard: React.FC = () => {
         )}
 
         {activeTab === 'grants' && (
-          <AdminGrantApplicationsView onRefreshData={loadAllAdminData} />
+          <AdminGrantApplicationsView
+            onRefreshData={loadAllAdminData}
+            onMessageApplicant={(applicant) => {
+              setPendingSupportApplicant({
+                ...applicant,
+                requestNonce: Date.now(),
+              });
+              setActiveTab('support');
+            }}
+          />
         )}
 
         {activeTab === 'demo_funds' && (

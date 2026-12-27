@@ -1796,7 +1796,7 @@ export const firestoreSync = {
           ...existingData,
           replies: updatedReplies,
           supportStatus: newStatus,
-          read: reply.senderRole === 'ADMIN' ? false : existingData.read, // Set unread for customer if admin replied
+          read: ['ADMIN', 'SUPPORT_REP', 'COMPLIANCE'].includes(reply.senderRole) ? false : existingData.read, // Set unread for customer if support/admin replied
           updatedAt: new Date().toISOString(),
         },
         { merge: true }
@@ -1817,6 +1817,7 @@ export const firestoreSync = {
     title: string;
     message: string;
     severity?: 'info' | 'success' | 'warning' | 'error';
+    adminAuthorId?: string;
     adminAuthorName?: string;
     adminAuthorRole?: string;
     initialStatus?: 'OPEN' | 'IN_PROGRESS' | 'RESOLVED';
@@ -1844,7 +1845,7 @@ export const firestoreSync = {
           {
             id: `reply_${Date.now()}`,
             sender: params.adminAuthorName ? 'support' : 'user',
-            senderId: params.userId,
+            senderId: params.adminAuthorName ? (params.adminAuthorId || 'monvera_support') : params.userId,
             senderName: params.adminAuthorName || 'Monvera Official Operations',
             senderRole: params.adminAuthorName ? 'ADMIN' : 'CUSTOMER',
             message: params.message.trim(),
@@ -1890,6 +1891,8 @@ export const firestoreSync = {
 
     // 2. Server API persistence with auth headers & configured endpoint
     let apiPersisted = false;
+    let apiFirestorePersisted = false;
+    let apiSavedStatus: string | undefined;
     try {
       if (typeof window !== 'undefined' && typeof fetch !== 'undefined') {
         const headers = await this._getSyncHeaders();
@@ -1901,6 +1904,13 @@ export const firestoreSync = {
         });
         if (res.ok) {
           apiPersisted = true;
+          const apiData = await res.json().catch(() => null);
+          if (apiData?.firestorePersisted === true) {
+            apiFirestorePersisted = true;
+          }
+          if (typeof apiData?.message?.status === 'string') {
+            apiSavedStatus = apiData.message.status;
+          }
         } else {
           const errData = await res.json().catch(() => ({}));
           console.warn('[FirestoreSync.saveChatMessage] API delivery failed:', res.status, errData?.error || '');
@@ -1910,16 +1920,52 @@ export const firestoreSync = {
       console.warn('[FirestoreSync.saveChatMessage] API request error:', apiErr?.message || apiErr);
     }
 
-    // 3. Firestore Cloud Persistence
-    let firestorePersisted = false;
-    if (db) {
+    // 3. Firestore Cloud Persistence (skip redundant client write when server already persisted to Firestore)
+    let firestorePersisted = apiFirestorePersisted;
+    if (db && !apiFirestorePersisted) {
       const path = `support_messages/${msg.id}`;
       try {
         const docRef = doc(db, 'support_messages', msg.id);
-        await setDoc(docRef, {
-          ...msg,
-          syncedAt: new Date().toISOString(),
-        }, { merge: true });
+        const nowIso = new Date().toISOString();
+        if (msg.sender === 'user') {
+          // Strict allowlist for direct customer Firestore writes (omit untrusted senderName, senderAvatar, readAt)
+          const cleanDirectPayload: Record<string, any> = {
+            id: msg.id,
+            userId: msg.userId,
+            sender: 'user',
+            message: msg.message,
+            timestamp: msg.timestamp,
+            syncedAt: nowIso,
+          };
+          if (msg.senderRole) cleanDirectPayload.senderRole = msg.senderRole;
+          if (typeof msg.userEmail === 'string' && msg.userEmail.trim()) {
+            cleanDirectPayload.userEmail = msg.userEmail.trim();
+          }
+          if (typeof msg.userAccountNumber === 'string' && msg.userAccountNumber.trim()) {
+            cleanDirectPayload.userAccountNumber = msg.userAccountNumber.trim();
+          }
+          if (apiSavedStatus !== 'read' && apiSavedStatus !== 'delivered' && msg.status !== 'read' && msg.status !== 'delivered') {
+            cleanDirectPayload.status = 'sent';
+          }
+          if (typeof msg.attachmentUrl === 'string' && msg.attachmentUrl.trim() && !/^data:image\/svg/i.test(msg.attachmentUrl.trim())) {
+            cleanDirectPayload.attachmentUrl = msg.attachmentUrl.trim();
+            if (msg.attachmentType === 'image' || msg.attachmentType === 'document') {
+              cleanDirectPayload.attachmentType = msg.attachmentType;
+            }
+            if (typeof msg.attachmentName === 'string' && msg.attachmentName.trim()) {
+              cleanDirectPayload.attachmentName = msg.attachmentName.trim();
+            }
+            if (typeof msg.attachmentSize === 'number' && Number.isFinite(msg.attachmentSize) && msg.attachmentSize >= 0) {
+              cleanDirectPayload.attachmentSize = msg.attachmentSize;
+            }
+          }
+          await setDoc(docRef, cleanDirectPayload, { merge: true });
+        } else {
+          await setDoc(docRef, {
+            ...msg,
+            syncedAt: nowIso,
+          }, { merge: true });
+        }
         firestorePersisted = true;
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, path);
@@ -2212,29 +2258,6 @@ export const firestoreSync = {
     const apiMsgMap = new Map<string, ChatMessage>();
     const firestoreMsgMap = new Map<string, ChatMessage>();
 
-    const getLocalAll = (): ChatMessage[] => {
-      try {
-        const map = new Map<string, ChatMessage>();
-        for (let i = 0; i < localStorage.length; i++) {
-          const key = localStorage.key(i);
-          if (key && (key.startsWith('monvera_chat_') || key === 'monvera_all_chat_messages')) {
-            const raw = localStorage.getItem(key);
-            if (raw) {
-              const msgs: ChatMessage[] = JSON.parse(raw);
-              msgs.forEach((m) => {
-                if (m && m.id) map.set(m.id, m);
-              });
-            }
-          }
-        }
-        return Array.from(map.values()).sort(
-          (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
-        );
-      } catch {
-        return [];
-      }
-    };
-
     const mergeAndEmit = () => {
       if (isDisposed) return;
       const merged = new Map<string, ChatMessage>();
@@ -2252,7 +2275,7 @@ export const firestoreSync = {
         }
       };
 
-      getLocalAll().forEach(applyMessage);
+      // Authoritative sources only: never merge arbitrary stale localStorage keys into the admin support stream
       apiMsgMap.forEach(applyMessage);
       firestoreMsgMap.forEach(applyMessage);
 
@@ -2366,7 +2389,7 @@ export const firestoreSync = {
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
 
-    // Immediate emission from local cache only; Firestore onSnapshot handles live updates when healthy
+    // Initial emission from authoritative in-memory API/Firestore maps only (no stale localStorage merging)
     mergeAndEmit();
 
     let unsubscribeFirestore: (() => void) | undefined;

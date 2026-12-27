@@ -5,6 +5,8 @@ import type {
   GrantApplicationAdminView,
   GrantAdminSummaryCounts,
   GrantFundingReserveSummary,
+  GrantReserveLedgerEntry,
+  AdminGrantReserveProvisionPayload,
   CreateGrantApplicationPayload,
   AdminGrantReviewPayload,
   AdminGrantPaymentStatusPayload,
@@ -183,11 +185,27 @@ export const grantApi = {
     applications: GrantApplicationAdminView[];
     summary: GrantAdminSummaryCounts;
     fundingReserve: GrantFundingReserveSummary;
+    reserveHistory?: GrantReserveLedgerEntry[];
   }> {
     const res = await fetchGrantWithAuthRetry('/api/admin/grants', getAuthHeaders, {
       method: 'GET',
     });
     return parseGrantJsonResponse(res, 'load grant applications');
+  },
+
+  async provisionGrantFundingReserve(
+    payload: AdminGrantReserveProvisionPayload
+  ): Promise<{
+    success: boolean;
+    fundingReserve: GrantFundingReserveSummary;
+    ledgerEntry: GrantReserveLedgerEntry;
+    message: string;
+  }> {
+    const res = await fetchGrantWithAuthRetry('/api/admin/grants/reserve/provision', getAuthHeaders, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return parseGrantJsonResponse(res, 'update grant funding reserve');
   },
 
   async reviewGrantApplicationAdmin(

@@ -101,12 +101,35 @@ export interface GrantApplicationCustomerView {
 }
 
 export interface GrantApplicationAdminView extends GrantApplicationCustomerView {
+  applicantUsername?: string | null;
   reviewNotes: string | null;
   reviewedByUid: string | null;
   reviewedByEmail: string | null;
   creditHoldReason: string | null;
   fundingReserveId: string | null;
   auditTrail: GrantAuditEntry[];
+}
+
+export type GrantReserveLedgerAction =
+  | 'RESERVE_DEPOSIT'
+  | 'RESERVE_AUTHORIZED'
+  | 'RESERVE_REVOKED'
+  | 'RESERVE_DISBURSEMENT';
+
+export interface GrantReserveLedgerEntry {
+  id: string;
+  reserveId: string;
+  action: GrantReserveLedgerAction;
+  amount: number;
+  balanceAfter: number;
+  currency: 'USD';
+  fundingSource: string | null;
+  fundingReference: string | null;
+  fundingAuthorized: boolean;
+  actorUid: string;
+  actorEmail: string | null;
+  notes: string | null;
+  timestamp: string;
 }
 
 export interface GrantFundingReserveSummary {
@@ -116,6 +139,25 @@ export interface GrantFundingReserveSummary {
   availableBalance: number;
   currency: 'USD';
   updatedAt: string | null;
+  latestFundingReference?: string | null;
+  authorizedByUid?: string | null;
+  authorizedByEmail?: string | null;
+  authorizedAt?: string | null;
+  revokedByUid?: string | null;
+  revokedByEmail?: string | null;
+  revokedAt?: string | null;
+  totalDeposited?: number;
+  totalDisbursed?: number;
+}
+
+export interface AdminGrantReserveProvisionPayload {
+  mode: 'DEPOSIT' | 'AUTHORIZE' | 'REVOKE';
+  amount?: number;
+  verifiedFundingSource?: string;
+  fundingReference?: string;
+  authorizeUsage?: boolean;
+  confirmExplicitAuthorization?: boolean;
+  notes?: string;
 }
 
 export interface GrantAdminSummaryCounts {
