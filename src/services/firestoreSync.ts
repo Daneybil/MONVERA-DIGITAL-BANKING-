@@ -28,6 +28,67 @@ import {
 // Double-investment prevention lock for concurrent clicks/requests
 const inFlightInvestmentLocks = new Set<string>();
 
+const CLIENT_CHAT_STATUS_RANK: Record<string, number> = {
+  sent: 1,
+  delivered: 2,
+  read: 3,
+};
+
+export function reconcileClientChatMessage(existing: ChatMessage, incoming: ChatMessage): ChatMessage {
+  const existingRank = CLIENT_CHAT_STATUS_RANK[existing.status || ''] || 0;
+  const incomingRank = CLIENT_CHAT_STATUS_RANK[incoming.status || ''] || 0;
+  const resolvedStatus =
+    incomingRank > existingRank
+      ? incoming.status
+      : existingRank > incomingRank
+        ? existing.status
+        : existing.status || incoming.status;
+
+  const resolvedReadAt = (existing as any).readAt || (incoming as any).readAt;
+  const resolvedDeliveredAt = (existing as any).deliveredAt || (incoming as any).deliveredAt;
+  const merged: ChatMessage & { readAt?: string; deliveredAt?: string } = {
+    ...existing,
+    ...incoming,
+    status: resolvedStatus,
+  };
+  if (resolvedReadAt) merged.readAt = resolvedReadAt;
+  if (resolvedDeliveredAt) merged.deliveredAt = resolvedDeliveredAt;
+  return merged;
+}
+
+export function clearSupportChatLocalCache(options?: { userId?: string; keepUserId?: string }): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    // Always remove shared/global chat cache to prevent cross-user leakage on shared devices
+    localStorage.removeItem('monvera_all_chat_messages');
+
+    const keepUserId = options?.keepUserId?.trim();
+    const targetUserId = options?.userId?.trim();
+    if (targetUserId) {
+      localStorage.removeItem(`monvera_chat_${targetUserId}`);
+      localStorage.removeItem(`monvera_typing_${targetUserId}`);
+    }
+
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key) continue;
+      if (key.startsWith('monvera_chat_') || key.startsWith('monvera_typing_')) {
+        const keepChatKey = keepUserId ? `monvera_chat_${keepUserId}` : null;
+        const keepTypingKey = keepUserId ? `monvera_typing_${keepUserId}` : null;
+        if (key !== keepChatKey && key !== keepTypingKey) {
+          keysToRemove.push(key);
+        }
+      }
+    }
+    for (const key of keysToRemove) {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage access errors in restricted browser contexts
+  }
+}
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
@@ -108,6 +169,28 @@ export function isNonExistentAccount(user: { id?: string; email?: string; firstN
 
 const inFlightReversals = new Set<string>();
 const inFlightTransfers = new Set<string>();
+
+/**
+ * Mirrors server-side attachment URL validation for direct Firestore fallback writes.
+ * Permits only valid HTTPS URLs or allowlisted non-SVG base64 data URIs.
+ */
+export function isSafeClientAttachmentUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (/^https:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+  if (/^data:image\/svg/i.test(trimmed)) return false;
+  return /^data:(image\/(?:png|jpeg|jpg|webp|gif|bmp|avif|tiff|heic|heif)|application\/pdf|application\/msword|application\/vnd\.openxmlformats-officedocument\.[a-zA-Z0-9.+-]+|text\/plain)(?:;[a-zA-Z0-9.=+-]+)*;base64,/i.test(
+    trimmed
+  );
+}
 
 export const firestoreSync = {
   /**
@@ -1947,7 +2030,7 @@ export const firestoreSync = {
           if (apiSavedStatus !== 'read' && apiSavedStatus !== 'delivered' && msg.status !== 'read' && msg.status !== 'delivered') {
             cleanDirectPayload.status = 'sent';
           }
-          if (typeof msg.attachmentUrl === 'string' && msg.attachmentUrl.trim() && !/^data:image\/svg/i.test(msg.attachmentUrl.trim())) {
+          if (isSafeClientAttachmentUrl(msg.attachmentUrl)) {
             cleanDirectPayload.attachmentUrl = msg.attachmentUrl.trim();
             if (msg.attachmentType === 'image' || msg.attachmentType === 'document') {
               cleanDirectPayload.attachmentType = msg.attachmentType;
@@ -2038,8 +2121,7 @@ export const firestoreSync = {
       if (!existing) {
         map.set(incoming.id, incoming);
       } else {
-        const resolvedStatus = existing.status === 'read' || incoming.status === 'read' ? 'read' : (incoming.status || existing.status);
-        map.set(incoming.id, { ...existing, ...incoming, status: resolvedStatus });
+        map.set(incoming.id, reconcileClientChatMessage(existing, incoming));
       }
     };
 
@@ -2101,6 +2183,13 @@ export const firestoreSync = {
     } catch {}
 
     return merged;
+  },
+
+  /**
+   * Clear support chat localStorage caches on logout or user switch without touching unrelated app preferences
+   */
+  clearSupportChatCache(options?: { userId?: string; keepUserId?: string }): void {
+    clearSupportChatLocalCache(options);
   },
 
   /**
@@ -2191,8 +2280,8 @@ export const firestoreSync = {
             const id = item?.id || d.id;
             if (id && item?.userId === userId) {
               const existing = map.get(id);
-              const resolvedStatus = existing?.status === 'read' || item.status === 'read' ? 'read' : (item.status || existing?.status);
-              map.set(id, { ...existing, ...item, id, status: resolvedStatus });
+              const normalizedIncoming = { ...item, id };
+              map.set(id, existing ? reconcileClientChatMessage(existing, normalizedIncoming) : normalizedIncoming);
             }
           });
 

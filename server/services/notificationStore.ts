@@ -341,6 +341,9 @@ export async function persistCustomerNotificationDetailed(
   return {
     notification: mergedMem,
     persistedToFirestore: false,
+    error: !adminConfigured
+      ? 'FIREBASE_ADMIN_UNCONFIGURED'
+      : 'FIRESTORE_INSTANCE_UNAVAILABLE',
   };
 }
 

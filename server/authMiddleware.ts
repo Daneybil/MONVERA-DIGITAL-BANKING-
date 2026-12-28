@@ -13,14 +13,48 @@ export interface AuthenticatedRequest extends Request {
   };
 }
 
+const LEGACY_DEV_ADMIN_SESSION_SALT = 'monvera-admin-auth-secure-hmac-salt-v1';
+
+function isProductionEnvironment(): boolean {
+  return (
+    process.env.NODE_ENV === 'production' ||
+    process.env.RAILWAY_ENVIRONMENT === 'production' ||
+    process.env.VERCEL_ENV === 'production'
+  );
+}
+
+function getCleanAdminPassword(): string {
+  return (process.env.ADMIN_PASSWORD || '').replace(/^["']|["']$/g, '').trim();
+}
+
+function getCleanAdminSessionSalt(): string {
+  let salt = (process.env.ADMIN_SESSION_SALT || '').trim();
+  if (
+    salt.length >= 2 &&
+    ((salt.startsWith('"') && salt.endsWith('"')) ||
+      (salt.startsWith("'") && salt.endsWith("'")))
+  ) {
+    salt = salt.slice(1, -1).trim();
+  }
+  return salt;
+}
+
+export function isAdminSessionSaltMissingInProduction(): boolean {
+  if (!isProductionEnvironment()) return false;
+  const salt = getCleanAdminSessionSalt();
+  return !salt || salt === LEGACY_DEV_ADMIN_SESSION_SALT;
+}
+
 /**
- * Derives a secure HMAC key for admin sessions from the server's ADMIN_PASSWORD and process salt.
- * If ADMIN_PASSWORD is not configured, returns an empty string (causing all signatures to fail closed).
+ * Derives a secure HMAC key for admin sessions from the server's ADMIN_PASSWORD and ADMIN_SESSION_SALT.
+ * - In production, both ADMIN_PASSWORD and a non-default ADMIN_SESSION_SALT are strictly required (fail closed).
+ * - In local development/test, falls back to the legacy isolated dev salt only when ADMIN_SESSION_SALT is unset.
  */
 function getAdminSessionSecret(): string {
-  const password = (process.env.ADMIN_PASSWORD || '').replace(/^["']|["']$/g, '').trim();
+  const password = getCleanAdminPassword();
   if (!password) return '';
-  const salt = process.env.ADMIN_SESSION_SALT || 'monvera-admin-auth-secure-hmac-salt-v1';
+  if (isAdminSessionSaltMissingInProduction()) return '';
+  const salt = getCleanAdminSessionSalt() || LEGACY_DEV_ADMIN_SESSION_SALT;
   return crypto.createHmac('sha256', salt).update(password).digest('hex');
 }
 
@@ -68,6 +102,9 @@ export function verifyAdminSessionToken(
 
   const secret = getAdminSessionSecret();
   if (!secret) {
+    if (isAdminSessionSaltMissingInProduction()) {
+      return { valid: false, reason: 'Server ADMIN_SESSION_SALT not configured for production' };
+    }
     return { valid: false, reason: 'Server ADMIN_PASSWORD not configured' };
   }
 
@@ -336,8 +373,11 @@ export async function evaluateRequireAdminAuth(
     });
   }
   if (!getAdminSessionSecret()) {
+    const missingProdSalt = isAdminSessionSaltMissingInProduction();
     return res.status(503).json({
-      error: 'SERVICE_UNAVAILABLE: Server administrator configuration (ADMIN_PASSWORD) is not configured.',
+      error: missingProdSalt
+        ? 'SERVICE_UNAVAILABLE: Server administrator configuration (ADMIN_SESSION_SALT) is not configured for production.'
+        : 'SERVICE_UNAVAILABLE: Server administrator configuration (ADMIN_PASSWORD) is not configured.',
       errorCode: 'CONFIG_UNAVAILABLE',
     });
   }

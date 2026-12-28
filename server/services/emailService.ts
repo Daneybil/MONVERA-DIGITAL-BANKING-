@@ -5,7 +5,9 @@ export interface EmailDispatchParams {
   to: string;
   recipientName?: string;
   subject?: string;
-  type: 'MONEY_RECEIVED' | 'MONEY_SENT' | 'SECURITY' | 'INVESTMENT';
+  title?: string;
+  body?: string;
+  type: 'MONEY_RECEIVED' | 'MONEY_SENT' | 'SECURITY' | 'INVESTMENT' | 'SYSTEM';
   amount?: number;
   senderName?: string;
   referenceNumber?: string;
@@ -25,6 +27,29 @@ export interface EmailDispatchResult {
   error?: string;
 }
 
+/**
+ * Escapes untrusted or dynamic values before interpolating into HTML email markup.
+ */
+export function escapeHtml(value: unknown): string {
+  const str = String(value ?? '');
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatEmailCurrencyAmount(amount: number, currency: string): string {
+  const safeCurrency = currency.trim().toUpperCase() || 'USD';
+  const formatted = amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (safeCurrency === 'USD') return `$${formatted}`;
+  if (safeCurrency === 'NGN') return `₦${formatted}`;
+  if (safeCurrency === 'EUR') return `€${formatted}`;
+  if (safeCurrency === 'GBP') return `£${formatted}`;
+  return `${formatted}`;
+}
+
 class EmailService {
   private sentCache = new Set<string>();
 
@@ -38,43 +63,160 @@ class EmailService {
   }
 
   /**
+   * Build safe, escaped HTML and plain-text email content without dispatching.
+   */
+  public buildEmailContent(params: EmailDispatchParams): { subject: string; html: string; text: string } {
+    const { html, text } = this.generateHtmlTemplate(params);
+    const subject =
+      params.subject ||
+      (params.type === 'MONEY_RECEIVED'
+        ? params.title || 'Money Received — Monvera Digital Bank'
+        : params.type === 'SYSTEM'
+          ? params.title || 'MONVERA Digital Banking Notification'
+          : params.type === 'SECURITY'
+            ? params.title || 'Security Alert — Monvera Digital Bank'
+            : params.title || 'Transaction Confirmation — Monvera');
+    return { subject, html, text };
+  }
+
+  /**
    * Generate high-contrast, luxury Monvera HTML email
    */
   private generateHtmlTemplate(params: EmailDispatchParams): { html: string; text: string } {
-    const amountStr = params.amount !== undefined
-      ? `$${params.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
-      : '';
+    const currency = (params.currency || 'USD').trim().toUpperCase() || 'USD';
+    const hasPositiveAmount = typeof params.amount === 'number' && Number.isFinite(params.amount) && params.amount > 0;
+    const amountStr =
+      params.amount !== undefined && Number.isFinite(params.amount)
+        ? formatEmailCurrencyAmount(params.amount, currency)
+        : '';
     const dateStr = params.timestamp
       ? new Date(params.timestamp).toUTCString()
       : new Date().toUTCString();
     const ref = params.referenceNumber || `MV-${Date.now().toString().slice(-6)}`;
     const recipient = params.recipientName || 'Monvera Client';
+    const senderDisplay = params.senderName || 'MONVERA Digital Banking';
+    const accountDisplay = params.accountMasked || 'Monvera Premier Checking';
     const isCredit = params.type === 'MONEY_RECEIVED';
+    const isDebit = params.type === 'MONEY_SENT';
+    const isSecurity = params.type === 'SECURITY';
+    const isSystem = params.type === 'SYSTEM';
+    const isGrantContext =
+      String(params.senderName || '').toLowerCase().includes('grant') ||
+      String(params.description || '').toLowerCase().includes('grant') ||
+      String(params.title || '').toLowerCase().includes('grant');
 
-    const title = isCredit ? 'Money Received' : params.type === 'MONEY_SENT' ? 'Money Sent' : 'Security Alert';
-    const highlightColor = isCredit ? '#10b981' : '#38bdf8';
-    const badgeText = isCredit ? 'CREDIT NOTICE' : 'DEBIT NOTICE';
+    const title = isSystem
+      ? params.title || 'Account Notification'
+      : isCredit
+        ? isGrantContext && params.title
+          ? params.title
+          : 'Money Received'
+        : isDebit
+          ? 'Money Sent'
+          : isSecurity
+            ? 'Security Alert'
+            : params.title || 'Account Notice';
+
+    const highlightColor = isCredit ? '#10b981' : isSystem ? '#38bdf8' : isSecurity ? '#f59e0b' : '#38bdf8';
+    const badgeText = isSystem
+      ? 'OFFICIAL NOTICE'
+      : isCredit
+        ? isGrantContext
+          ? 'GRANT CREDIT'
+          : 'CREDIT NOTICE'
+        : isDebit
+          ? 'DEBIT NOTICE'
+          : isSecurity
+            ? 'SECURITY ALERT'
+            : 'ACCOUNT NOTICE';
+    const sectionLabel = isSystem
+      ? 'Official Account Notification'
+      : isSecurity
+        ? 'Account Security Notice'
+        : 'Transaction Confirmation';
+    const statusLabel = isSystem ? 'STATUS: UPDATE' : isSecurity ? 'STATUS: ALERT' : 'STATUS: COMPLETED';
+    const dynamicBody =
+      typeof params.body === 'string' && params.body.trim()
+        ? params.body.trim()
+        : typeof params.description === 'string' && params.description.trim()
+          ? params.description.trim()
+          : '';
+
+    const leadText = isSystem
+      ? dynamicBody || `You have a new notification from MONVERA Digital Banking regarding reference ${ref}.`
+      : isSecurity
+        ? dynamicBody || 'New activity or sign-in was detected on your Monvera account. If this was not you, lock your cards immediately.'
+        : isCredit
+          ? dynamicBody || `You have received ${amountStr} ${currency} into your Monvera account.`
+          : `You have sent ${amountStr} ${currency} from your Monvera account.`;
+
+    const detailsTextLines = [
+      `• Reference: ${ref}`,
+      ...(hasPositiveAmount ? [`• Amount: ${amountStr} ${currency}`] : []),
+      ...(isCredit
+        ? [`• Sender: ${senderDisplay}`]
+        : isDebit
+          ? [`• Recipient: ${recipient}`]
+          : [`• Recipient: ${recipient}`]),
+      `• Account: ${accountDisplay}`,
+      `• Date & Time: ${dateStr}`,
+      `• Status: ${isSystem ? 'UPDATE' : isSecurity ? 'ALERT' : 'COMPLETED'}`,
+    ];
 
     const textFallback = `
-Monvera Digital Bank — Official Transaction Notice
+MONVERA Digital Banking — ${title}
 --------------------------------------------------
 Dear ${recipient},
 
-${isCredit ? `You have received ${amountStr} into your Monvera account.` : `You have sent ${amountStr} from your Monvera account.`}
+${leadText}
 
-Transaction Details:
-• Reference: ${ref}
-• Amount: ${amountStr} USD
-• ${isCredit ? 'Sender' : 'Recipient'}: ${isCredit ? (params.senderName || 'Bennett Johnson') : (params.recipientName || 'Client')}
-• Account: ${params.accountMasked || 'Monvera Premier Checking (•••• 0001)'}
-• Date & Time: ${dateStr}
-• Status: COMPLETED
+Details:
+${detailsTextLines.join('\n')}
 
 Security Note:
-Monvera Digital Bank staff will NEVER ask for your password, PIN, or two-factor authentication codes.
+MONVERA Digital Banking staff will NEVER ask for your password, PIN, or two-factor authentication codes.
 --------------------------------------------------
-Monvera Digital Banking | Premier Private Wealth & Treasury
+MONVERA Digital Banking | Premier Private Wealth & Treasury
     `.trim();
+
+    const safeTitle = escapeHtml(title);
+    const safeBadgeText = escapeHtml(badgeText);
+    const safeSectionLabel = escapeHtml(sectionLabel);
+    const safeRef = escapeHtml(ref);
+    const safeRecipient = escapeHtml(recipient);
+    const safeSender = escapeHtml(senderDisplay);
+    const safeAccount = escapeHtml(accountDisplay);
+    const safeDate = escapeHtml(dateStr);
+    const safeCurrency = escapeHtml(currency);
+    const safeAmountStr = escapeHtml(amountStr);
+    const safeStatusLabel = escapeHtml(statusLabel);
+    const safeLeadHtml = escapeHtml(leadText).replace(/\r?\n/g, '<br>');
+    const safeDescriptionHtml =
+      params.description && params.description.trim() && params.description.trim() !== leadText
+        ? `<div style="margin-top: 8px; font-size: 13px; color: #cbd5e1;">${escapeHtml(params.description.trim())}</div>`
+        : '';
+
+    const amountCardHtml = hasPositiveAmount
+      ? `
+              <!-- Amount Card -->
+              <div style="background-color: #020617; border: 1px solid #1e293b; border-radius: 12px; padding: 24px; text-align: center; margin-bottom: 24px;">
+                <div style="font-size: 12px; color: #94a3b8; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px;">${isSystem ? 'Referenced Amount' : 'Total Settled Amount'}</div>
+                <div style="font-size: 38px; font-weight: 900; color: ${highlightColor}; margin: 8px 0;">${isCredit ? '+' : isDebit ? '-' : ''}${safeAmountStr} <span style="font-size: 16px; color: #64748b; font-weight: 600;">${safeCurrency}</span></div>
+                <div style="display: inline-block; padding: 4px 10px; background-color: #1e293b; border-radius: 6px; font-size: 11px; color: #cbd5e1; font-family: monospace;">${safeStatusLabel}</div>
+              </div>`
+      : '';
+
+    const messageCardHtml =
+      isSystem || isSecurity || (isCredit && isGrantContext && dynamicBody)
+        ? `
+              <div style="background-color: #020617; border: 1px solid #1e293b; border-radius: 12px; padding: 18px 20px; margin-bottom: 24px; font-size: 14px; line-height: 1.65; color: #e2e8f0;">
+                ${safeLeadHtml}
+                ${safeDescriptionHtml}
+              </div>`
+        : '';
+
+    const counterpartyLabel = isCredit ? 'Sender' : 'Recipient';
+    const counterpartyValue = isCredit ? safeSender : safeRecipient;
 
     const html = `
 <!DOCTYPE html>
@@ -82,7 +224,7 @@ Monvera Digital Banking | Premier Private Wealth & Treasury
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${title} — Monvera</title>
+  <title>${safeTitle} — Monvera</title>
 </head>
 <body style="margin: 0; padding: 0; background-color: #030712; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #f9fafb;">
   <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #030712; padding: 40px 20px;">
@@ -96,10 +238,10 @@ Monvera Digital Banking | Premier Private Wealth & Treasury
                 <tr>
                   <td>
                     <div style="font-size: 20px; font-weight: 900; letter-spacing: 2px; color: #ffffff;">MONVERA</div>
-                    <div style="font-size: 11px; letter-spacing: 1px; color: #10b981; font-weight: 700; text-transform: uppercase;">Private Wealth & Digital Banking</div>
+                    <div style="font-size: 11px; letter-spacing: 1px; color: #10b981; font-weight: 700; text-transform: uppercase;">Private Wealth &amp; Digital Banking</div>
                   </td>
                   <td align="right">
-                    <span style="display: inline-block; padding: 6px 12px; background-color: rgba(16, 185, 129, 0.15); border: 1px solid #10b981; border-radius: 9999px; font-size: 11px; font-weight: 800; color: #34d399; letter-spacing: 0.5px;">${badgeText}</span>
+                    <span style="display: inline-block; padding: 6px 12px; background-color: rgba(16, 185, 129, 0.15); border: 1px solid #10b981; border-radius: 9999px; font-size: 11px; font-weight: 800; color: #34d399; letter-spacing: 0.5px;">${safeBadgeText}</span>
                   </td>
                 </tr>
               </table>
@@ -109,39 +251,35 @@ Monvera Digital Banking | Premier Private Wealth & Treasury
           <!-- Body -->
           <tr>
             <td style="padding: 36px 32px 24px 32px;">
-              <div style="font-size: 13px; font-weight: 600; color: #94a3b8; text-transform: uppercase; letter-spacing: 1px;">Transaction Confirmation</div>
-              <h1 style="margin: 8px 0 24px 0; font-size: 26px; font-weight: 800; color: #ffffff;">${title}</h1>
+              <div style="font-size: 13px; font-weight: 600; color: #94a3b8; text-transform: uppercase; letter-spacing: 1px;">${safeSectionLabel}</div>
+              <h1 style="margin: 8px 0 24px 0; font-size: 26px; font-weight: 800; color: #ffffff;">${safeTitle}</h1>
 
-              <!-- Amount Card -->
-              <div style="background-color: #020617; border: 1px solid #1e293b; border-radius: 12px; padding: 24px; text-align: center; margin-bottom: 28px;">
-                <div style="font-size: 12px; color: #94a3b8; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px;">Total Settled Amount</div>
-                <div style="font-size: 38px; font-weight: 900; color: ${highlightColor}; margin: 8px 0;">${isCredit ? '+' : '-'}${amountStr} <span style="font-size: 16px; color: #64748b; font-weight: 600;">USD</span></div>
-                <div style="display: inline-block; padding: 4px 10px; background-color: #1e293b; border-radius: 6px; font-size: 11px; color: #cbd5e1; font-family: monospace;">STATUS: COMPLETED</div>
-              </div>
+              ${messageCardHtml}
+              ${amountCardHtml}
 
               <!-- Transaction Meta Table -->
               <table width="100%" border="0" cellspacing="0" cellpadding="0" style="font-size: 14px; margin-bottom: 28px;">
                 <tr>
                   <td style="padding: 10px 0; border-bottom: 1px solid #1e293b; color: #94a3b8;">Reference Number</td>
-                  <td align="right" style="padding: 10px 0; border-bottom: 1px solid #1e293b; color: #f1f5f9; font-weight: 700; font-family: monospace;">${ref}</td>
+                  <td align="right" style="padding: 10px 0; border-bottom: 1px solid #1e293b; color: #f1f5f9; font-weight: 700; font-family: monospace;">${safeRef}</td>
                 </tr>
                 <tr>
-                  <td style="padding: 10px 0; border-bottom: 1px solid #1e293b; color: #94a3b8;">${isCredit ? 'Sender' : 'Recipient'}</td>
-                  <td align="right" style="padding: 10px 0; border-bottom: 1px solid #1e293b; color: #f1f5f9; font-weight: 600;">${isCredit ? (params.senderName || 'Bennett Johnson') : (params.recipientName || 'Client')}</td>
+                  <td style="padding: 10px 0; border-bottom: 1px solid #1e293b; color: #94a3b8;">${counterpartyLabel}</td>
+                  <td align="right" style="padding: 10px 0; border-bottom: 1px solid #1e293b; color: #f1f5f9; font-weight: 600;">${counterpartyValue}</td>
                 </tr>
                 <tr>
                   <td style="padding: 10px 0; border-bottom: 1px solid #1e293b; color: #94a3b8;">Beneficiary Account</td>
-                  <td align="right" style="padding: 10px 0; border-bottom: 1px solid #1e293b; color: #f1f5f9; font-weight: 600;">${params.accountMasked || 'Monvera Premier Checking'}</td>
+                  <td align="right" style="padding: 10px 0; border-bottom: 1px solid #1e293b; color: #f1f5f9; font-weight: 600;">${safeAccount}</td>
                 </tr>
                 <tr>
                   <td style="padding: 10px 0; border-bottom: 1px solid #1e293b; color: #94a3b8;">Timestamp</td>
-                  <td align="right" style="padding: 10px 0; border-bottom: 1px solid #1e293b; color: #f1f5f9; font-weight: 600;">${dateStr}</td>
+                  <td align="right" style="padding: 10px 0; border-bottom: 1px solid #1e293b; color: #f1f5f9; font-weight: 600;">${safeDate}</td>
                 </tr>
               </table>
 
               <!-- Security Box -->
               <div style="background-color: rgba(30, 41, 59, 0.5); border-left: 3px solid #10b981; padding: 14px 16px; border-radius: 4px; font-size: 12px; line-height: 1.6; color: #94a3b8;">
-                <strong style="color: #f1f5f9;">Security Protection Notice:</strong> Monvera Digital Banking will never contact you requesting your online banking password, debit card PIN, or two-factor authentication codes.
+                <strong style="color: #f1f5f9;">Security Protection Notice:</strong> MONVERA Digital Banking will never contact you requesting your online banking password, debit card PIN, or two-factor authentication codes.
               </div>
             </td>
           </tr>
@@ -190,8 +328,7 @@ Monvera Digital Banking | Premier Private Wealth & Treasury
       return { success: true, delivered: false, status: 'INVALID_EMAIL', error: 'Invalid recipient email' };
     }
 
-    const { html, text } = this.generateHtmlTemplate(params);
-    const subject = params.subject || (params.type === 'MONEY_RECEIVED' ? 'Money Received — Monvera Digital Bank' : 'Transaction Confirmation — Monvera');
+    const { subject, html, text } = this.buildEmailContent(params);
 
     const resendKey = process.env.RESEND_API_KEY;
     const sendgridKey = process.env.SENDGRID_API_KEY;

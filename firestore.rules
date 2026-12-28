@@ -35,7 +35,20 @@ service cloud.firestore {
         (!('dailyTransactionLimit' in request.resource.data) || request.resource.data.dailyTransactionLimit <= 1000000) &&
         (!('kycStatus' in request.resource.data) || request.resource.data.kycStatus == 'unverified') &&
         (!('kycVerifiedAt' in request.resource.data) || request.resource.data.kycVerifiedAt == null) &&
-        (!('kycItemReviews' in request.resource.data) || request.resource.data.kycItemReviews == null)
+        (!('kycItemReviews' in request.resource.data) || request.resource.data.kycItemReviews == null) &&
+        !request.resource.data.keys().hasAny([
+          'hasApprovedGrant',
+          'creditedGrants',
+          'adminSessionToken',
+          'welcomeRewardPaid',
+          'totalDeposited',
+          'balance',
+          'checkingBalance',
+          'savingsBalance',
+          'grantEligibilityLocked',
+          'isAdmin',
+          'roleLevel'
+        ])
       );
 
       allow update: if isAdmin() || (
@@ -47,6 +60,22 @@ service cloud.firestore {
         (!('status' in request.resource.data) || request.resource.data.status == resource.data.get('status', null) || (resource.data.get('status', null) == null && request.resource.data.status == 'active')) &&
         // Prevent dailyTransactionLimit escalation
         (!('dailyTransactionLimit' in request.resource.data) || request.resource.data.dailyTransactionLimit == resource.data.get('dailyTransactionLimit', null)) &&
+        // Prevent immutable identity & server-owned field tampering
+        (resource.data.get('permanentAccountNumber', null) == null || request.resource.data.get('permanentAccountNumber', null) == resource.data.get('permanentAccountNumber', null)) &&
+        (resource.data.get('email', null) == null || request.resource.data.get('email', null) == resource.data.get('email', null)) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'hasApprovedGrant',
+          'creditedGrants',
+          'adminSessionToken',
+          'welcomeRewardPaid',
+          'totalDeposited',
+          'balance',
+          'checkingBalance',
+          'savingsBalance',
+          'grantEligibilityLocked',
+          'isAdmin',
+          'roleLevel'
+        ]) &&
         // Prevent KYC status self-promotion / tampering
         (!('kycStatus' in request.resource.data) || request.resource.data.kycStatus == resource.data.get('kycStatus', null) || (resource.data.get('kycStatus', null) == null && request.resource.data.kycStatus == 'unverified')) &&
         (!('kycVerifiedAt' in request.resource.data) || request.resource.data.kycVerifiedAt == resource.data.get('kycVerifiedAt', null)) &&
@@ -62,10 +91,26 @@ service cloud.firestore {
 
       allow delete: if false;
 
-      // KYC Documents Subcollection: Private documents restricted to owner and administrator
+      // KYC Documents Subcollection: Private compliance documents restricted to owner and administrator
+      // Owners cannot delete submitted documents or alter documents after KYC verification.
       match /kyc_documents/{docId} {
         allow read: if (isSignedIn() && request.auth.uid == userId) || isAdmin();
-        allow create, update, delete: if (isSignedIn() && request.auth.uid == userId) || isAdmin();
+        allow create: if isAdmin() || (
+          isSignedIn() &&
+          request.auth.uid == userId &&
+          docId in ['front', 'back', 'address', 'selfie', 'ssn'] &&
+          (!('imageBase64' in request.resource.data) || request.resource.data.imageBase64 is string) &&
+          (!('status' in request.resource.data) || request.resource.data.status in ['pending', 'submitted'])
+        );
+        allow update: if isAdmin() || (
+          isSignedIn() &&
+          request.auth.uid == userId &&
+          docId in ['front', 'back', 'address', 'selfie', 'ssn'] &&
+          get(/databases/$(database)/documents/users/$(userId)).data.get('kycStatus', 'unverified') != 'verified' &&
+          (!('imageBase64' in request.resource.data) || request.resource.data.imageBase64 is string) &&
+          (!('status' in request.resource.data) || request.resource.data.status == resource.data.get('status', null) || request.resource.data.status in ['pending', 'submitted'])
+        );
+        allow delete: if isAdmin();
       }
 
       // User Notification Preferences Subcollection
@@ -76,7 +121,35 @@ service cloud.firestore {
 
       // User Push Notification Tokens Subcollection
       match /notificationTokens/{tokenId} {
-        allow read, create, update, delete: if (isSignedIn() && request.auth.uid == userId) || isAdmin();
+        allow read, delete: if (isSignedIn() && request.auth.uid == userId) || isAdmin();
+        allow create, update: if isAdmin() || (
+          isSignedIn() &&
+          request.auth.uid == userId &&
+          request.resource.data.keys().hasOnly([
+            'token',
+            'platform',
+            'userAgent',
+            'updatedAt',
+            'createdAt',
+            'userId',
+            'deviceId',
+            'enabled',
+            'active',
+            'lastSeenAt',
+            'browser',
+            'os',
+            'provider',
+            'tokenId',
+            'id',
+            'appVersion'
+          ]) &&
+          (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid) &&
+          (!('token' in request.resource.data) || (
+            request.resource.data.token is string &&
+            request.resource.data.token.size() >= 10 &&
+            request.resource.data.token.size() <= 4096
+          ))
+        );
       }
     }
 
@@ -130,19 +203,19 @@ service cloud.firestore {
     }
 
     // 6. Notifications Collection: notifications/{notificationId}
-    // Private notifications: Customers can access, update read status, and dismiss only their own notifications.
+    // Private notifications: Customers can read and update only read/readAt on their own notifications.
+    // Creating and deleting notifications from client SDK is denied (server Admin SDK / admin only).
     match /notifications/{notificationId} {
       allow read: if isAdmin() || (isSignedIn() && resource != null && resource.data.get('userId', '') == request.auth.uid);
-      allow create: if isAdmin() || (
-        isSignedIn() &&
-        request.resource.data.get('userId', '') == request.auth.uid
-      );
+      allow create: if isAdmin();
       allow update: if isAdmin() || (
         isSignedIn() &&
+        resource != null &&
         resource.data.get('userId', '') == request.auth.uid &&
-        request.resource.data.get('userId', '') == request.auth.uid
+        request.resource.data.get('userId', '') == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt'])
       );
-      allow delete: if isAdmin() || (isSignedIn() && resource != null && resource.data.get('userId', '') == request.auth.uid);
+      allow delete: if isAdmin();
     }
 
     // Root Notification Preferences & Push Tokens
@@ -255,8 +328,28 @@ service cloud.firestore {
 
     match /support_tickets/{ticketId} {
       allow read: if isAdmin() || (isSignedIn() && resource != null && resource.data.get('userId', '') == request.auth.uid);
-      allow create: if isAdmin() || (isSignedIn() && request.resource.data.get('userId', '') == request.auth.uid);
-      allow update, delete: if isAdmin() || (isSignedIn() && resource != null && resource.data.get('userId', '') == request.auth.uid);
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        request.resource.data.get('userId', '') == request.auth.uid &&
+        (!('status' in request.resource.data) || request.resource.data.status in ['OPEN', 'open', 'PENDING', 'pending']) &&
+        !request.resource.data.keys().hasAny(['assignedTo', 'adminNotes', 'resolution', 'resolvedAt', 'resolvedBy'])
+      );
+      allow update: if isAdmin() || (
+        isSignedIn() &&
+        resource != null &&
+        resource.data.get('userId', '') == request.auth.uid &&
+        request.resource.data.get('userId', '') == request.auth.uid &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'status',
+          'assignedTo',
+          'adminNotes',
+          'resolution',
+          'resolvedAt',
+          'resolvedBy',
+          'userId'
+        ])
+      );
+      allow delete: if isAdmin();
     }
 
     // 8. Loans & Credit Facilities Collection: loans/{loanId}
@@ -286,6 +379,15 @@ service cloud.firestore {
         resource.data.get('userId', '') == request.auth.uid &&
         request.resource.data.get('userId', '') == request.auth.uid &&
         request.resource.data.get('status', null) == resource.data.get('status', null) &&
+        request.resource.data.get('amount', null) == resource.data.get('amount', null) &&
+        request.resource.data.get('principal', null) == resource.data.get('principal', null) &&
+        request.resource.data.get('interestRate', null) == resource.data.get('interestRate', null) &&
+        request.resource.data.get('termDays', null) == resource.data.get('termDays', null) &&
+        request.resource.data.get('durationDays', null) == resource.data.get('durationDays', null) &&
+        request.resource.data.get('durationMonths', null) == resource.data.get('durationMonths', null) &&
+        request.resource.data.get('monthlyPayment', null) == resource.data.get('monthlyPayment', null) &&
+        request.resource.data.get('totalPayable', null) == resource.data.get('totalPayable', null) &&
+        request.resource.data.get('currency', null) == resource.data.get('currency', null) &&
         request.resource.data.get('disbursedAmount', 0) == resource.data.get('disbursedAmount', 0) &&
         request.resource.data.get('disbursedAt', '') == resource.data.get('disbursedAt', '') &&
         request.resource.data.get('approvedAt', '') == resource.data.get('approvedAt', '') &&

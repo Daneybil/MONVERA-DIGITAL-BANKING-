@@ -7,6 +7,7 @@ import {
 import {
   createGrantApplication,
   listCustomerGrantApplications,
+  getCustomerGrantApplicationsWithEligibility,
   getCustomerGrantApplicationById,
   listAdminGrantApplications,
   getGrantFundingReserveSummary,
@@ -38,6 +39,9 @@ function sendGrantRouteError(res: Response, err: any, fallbackMessage: string) {
   const statusCode = typeof err?.statusCode === 'number' ? err.statusCode : 500;
   const errorCode = typeof err?.errorCode === 'string' ? err.errorCode : 'GRANT_SERVICE_ERROR';
   const message = typeof err?.message === 'string' && err.message.trim() ? err.message : fallbackMessage;
+  if (statusCode >= 500) {
+    console.error(`[grantRoutes] ${statusCode} ${errorCode}: ${message}`);
+  }
   return res.status(statusCode).json({
     success: false,
     errorCode,
@@ -89,10 +93,11 @@ export function createGrantRouter(deps?: GrantServiceDeps): Router {
     }
 
     try {
-      const applications = await listCustomerGrantApplications(authUid, deps);
+      const result = await getCustomerGrantApplicationsWithEligibility(authUid, deps);
       return res.json({
         success: true,
-        applications,
+        applications: result.applications,
+        eligibility: result.eligibility,
       });
     } catch (err: any) {
       return sendGrantRouteError(res, err, 'Unable to load grant applications.');
@@ -127,26 +132,44 @@ export function createGrantRouter(deps?: GrantServiceDeps): Router {
 
   // --- ADMIN ENDPOINTS (Strict requireAdminAuth Middleware) ---
 
-  router.get('/api/admin/grants', requireAdminAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  router.get('/api/admin/grants', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const result = await listAdminGrantApplications(deps);
+      const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
+      const rawReserveLimit = req.query.reserveLedgerLimit !== undefined ? Number(req.query.reserveLedgerLimit) : undefined;
+      const status = typeof req.query.status === 'string' && req.query.status.trim() ? req.query.status.trim() : undefined;
+      const paymentStatus =
+        typeof req.query.paymentStatus === 'string' && req.query.paymentStatus.trim()
+          ? req.query.paymentStatus.trim()
+          : undefined;
+      const cursor = typeof req.query.cursor === 'string' && req.query.cursor.trim() ? req.query.cursor.trim() : undefined;
+
+      const result = await listAdminGrantApplications(deps, {
+        limit: Number.isFinite(rawLimit) ? rawLimit : undefined,
+        cursor,
+        status: status as any,
+        paymentStatus: paymentStatus as any,
+        reserveLedgerLimit: Number.isFinite(rawReserveLimit) ? rawReserveLimit : undefined,
+      });
       return res.json({
         success: true,
         applications: result.applications,
         summary: result.summary,
+        summaryScope: result.summaryScope,
         fundingReserve: result.fundingReserve,
         reserveHistory: result.reserveHistory,
+        pagination: result.pagination,
       });
     } catch (err: any) {
       return sendGrantRouteError(res, err, 'Unable to retrieve grant applications for admin review.');
     }
   });
 
-  router.get('/api/admin/grants/reserve/history', requireAdminAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  router.get('/api/admin/grants/reserve/history', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
+      const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
       const [fundingReserve, reserveHistory] = await Promise.all([
         getGrantFundingReserveSummary(deps),
-        getGrantFundingReserveLedger(deps),
+        getGrantFundingReserveLedger(deps, Number.isFinite(rawLimit) ? rawLimit : undefined),
       ]);
       return res.json({
         success: true,

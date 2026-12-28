@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
   CheckCircle2,
@@ -6,6 +6,7 @@ import {
   Eye,
   Filter,
   Globe,
+  Loader2,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -26,8 +27,10 @@ import { grantApi } from '../../services/grantApi';
 import { useAuth } from '../../context/AuthContext';
 import {
   MONVERA_GRANT_PROGRAMME_CONFIG,
+  normalizeGrantAdminSummaryScope,
   type AdminGrantReserveProvisionPayload,
   type GrantAdminSummaryCounts,
+  type GrantAdminSummaryScope,
   type GrantApplicationAdminView,
   type GrantApplicationStatus,
   type GrantFundingReserveSummary,
@@ -110,6 +113,7 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
     paymentProcessing: 0,
     paid: 0,
   });
+  const [summaryScope, setSummaryScope] = useState<GrantAdminSummaryScope>('COMPLETE');
   const [fundingReserve, setFundingReserve] = useState<GrantFundingReserveSummary | null>(null);
   const [reserveHistory, setReserveHistory] = useState<GrantReserveLedgerEntry[]>([]);
   const [showReserveControls, setShowReserveControls] = useState<boolean>(false);
@@ -127,9 +131,39 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
   } | null>(null);
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isLoadingMore, setIsLoadingMore] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState<boolean>(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | GrantApplicationStatus>('ALL');
+
+  const GRANT_PAGE_SIZE = 50;
+
+  const mergeApplicationsDeduped = (
+    existing: GrantApplicationAdminView[],
+    incoming: GrantApplicationAdminView[]
+  ): GrantApplicationAdminView[] => {
+    const byId = new Map<string, GrantApplicationAdminView>();
+    for (const app of existing) byId.set(app.id, app);
+    for (const app of incoming) byId.set(app.id, app);
+    return Array.from(byId.values()).sort(
+      (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
+    );
+  };
+
+  const computeSummaryFromApplications = (
+    list: GrantApplicationAdminView[]
+  ): GrantAdminSummaryCounts => ({
+    total: list.length,
+    pendingReview: list.filter((a) => a.status === 'PENDING_REVIEW').length,
+    underReview: list.filter((a) => a.status === 'UNDER_REVIEW').length,
+    approved: list.filter((a) => a.status === 'APPROVED').length,
+    rejected: list.filter((a) => a.status === 'REJECTED').length,
+    paymentProcessing: list.filter((a) => a.status === 'PAYMENT_PROCESSING').length,
+    paid: list.filter((a) => a.status === 'PAID').length,
+  });
 
   const [inspectApp, setInspectApp] = useState<GrantApplicationAdminView | null>(null);
   const [actionModal, setActionModal] = useState<{
@@ -140,40 +174,81 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
   const [rejectionReasonInput, setRejectionReasonInput] = useState<string>('');
   const [reviewNotesInput, setReviewNotesInput] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const submittingRef = useRef<boolean>(false);
+  const [modalError, setModalError] = useState<string | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{
     type: 'success' | 'error';
     message: string;
   } | null>(null);
 
-  const loadGrantQueue = async () => {
+  const loadGrantQueue = async (filterOverride?: 'ALL' | GrantApplicationStatus) => {
     setIsLoading(true);
     setLoadError(null);
+    setLoadMoreError(null);
+    const activeFilter = filterOverride ?? statusFilter;
     try {
-      const res = await grantApi.getAdminGrantApplications();
-      setApplications(res.applications || []);
-      setSummary(
-        res.summary || {
-          total: 0,
-          pendingReview: 0,
-          underReview: 0,
-          approved: 0,
-          rejected: 0,
-          paymentProcessing: 0,
-          paid: 0,
-        }
-      );
+      const res = await grantApi.getAdminGrantApplications({
+        limit: GRANT_PAGE_SIZE,
+        ...(activeFilter !== 'ALL' ? { status: activeFilter } : {}),
+      });
+      const pageApps = mergeApplicationsDeduped([], res.applications || []);
+      const resolvedScope = res.summary ? normalizeGrantAdminSummaryScope(res.summaryScope) : 'PAGE_ONLY';
+      setApplications(pageApps);
+      setSummary(res.summary || computeSummaryFromApplications(pageApps));
+      setSummaryScope(resolvedScope);
       setFundingReserve(res.fundingReserve || null);
       setReserveHistory(res.reserveHistory || []);
+      setHasMore(Boolean(res.pagination?.hasMore && res.pagination?.nextCursor));
+      setNextCursor(res.pagination?.nextCursor || null);
     } catch (err: any) {
       setLoadError(err?.message || 'Unable to retrieve grant applications from server.');
+      setHasMore(false);
+      setNextCursor(null);
     } finally {
       setIsLoading(false);
     }
   };
 
+  const handleLoadMoreGrants = async () => {
+    if (isLoadingMore || isLoading || !hasMore || !nextCursor) return;
+    setIsLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const res = await grantApi.getAdminGrantApplications({
+        limit: GRANT_PAGE_SIZE,
+        cursor: nextCursor,
+        ...(statusFilter !== 'ALL' ? { status: statusFilter } : {}),
+      });
+      const incoming = res.applications || [];
+      const mergedSnapshot = mergeApplicationsDeduped(applications, incoming);
+      setApplications(mergedSnapshot);
+      const incomingScope = res.summary ? normalizeGrantAdminSummaryScope(res.summaryScope) : 'PAGE_ONLY';
+      if (incomingScope === 'COMPLETE' && res.summary) {
+        setSummary(res.summary);
+        setSummaryScope('COMPLETE');
+      } else {
+        setSummary(computeSummaryFromApplications(mergedSnapshot));
+        setSummaryScope('PAGE_ONLY');
+      }
+      if (res.fundingReserve) setFundingReserve(res.fundingReserve);
+      if (res.reserveHistory) setReserveHistory(res.reserveHistory);
+
+      const newCursor = res.pagination?.nextCursor || null;
+      const moreAvailable = Boolean(
+        res.pagination?.hasMore && newCursor && newCursor !== nextCursor && incoming.length > 0
+      );
+      setHasMore(moreAvailable);
+      setNextCursor(moreAvailable ? newCursor : null);
+    } catch (err: any) {
+      setLoadMoreError(err?.message || 'Unable to load additional grant applications.');
+    } finally {
+      setIsLoadingMore(false);
+    }
+  };
+
   useEffect(() => {
-    loadGrantQueue();
-  }, []);
+    loadGrantQueue(statusFilter);
+  }, [statusFilter]);
 
   const openReserveModal = (mode: 'DEPOSIT' | 'AUTHORIZE' | 'REVOKE') => {
     setReserveFeedback(null);
@@ -298,6 +373,7 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
     type: 'UNDER_REVIEW' | 'APPROVE' | 'REJECT' | 'PAYMENT_PROCESSING' | 'PAID',
     app: GrantApplicationAdminView
   ) => {
+    setModalError(null);
     setActionFeedback(null);
     setApprovedAmountInput(String(app.approvedAmount ?? app.requestedAmount));
     setRejectionReasonInput('');
@@ -305,12 +381,25 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
     setActionModal({ type, app });
   };
 
+  const closeActionModal = () => {
+    if (submittingRef.current || isSubmitting) return;
+    setModalError(null);
+    setActionModal(null);
+  };
+
   const handleConfirmAction = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!actionModal || isSubmitting) return;
+    if (!actionModal || submittingRef.current || isSubmitting) return;
 
     const { type, app } = actionModal;
+    if (type === 'PAID' && (app.status === 'PAID' || app.credited)) {
+      setModalError('This grant application has already been disbursed and marked Paid.');
+      return;
+    }
+
+    submittingRef.current = true;
     setIsSubmitting(true);
+    setModalError(null);
     setActionFeedback(null);
 
     try {
@@ -323,30 +412,22 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
             parsed < MONVERA_GRANT_PROGRAMME_CONFIG.minAmountUsd ||
             parsed > MONVERA_GRANT_PROGRAMME_CONFIG.maxAmountUsd
           ) {
-            setActionFeedback({
-              type: 'error',
-              message: `Final approved amount must be between $${MONVERA_GRANT_PROGRAMME_CONFIG.minAmountUsd.toLocaleString('en-US')} and $${MONVERA_GRANT_PROGRAMME_CONFIG.maxAmountUsd.toLocaleString('en-US')} USD.`,
-            });
-            setIsSubmitting(false);
+            setModalError(
+              `Final approved amount must be between $${MONVERA_GRANT_PROGRAMME_CONFIG.minAmountUsd.toLocaleString('en-US')} and $${MONVERA_GRANT_PROGRAMME_CONFIG.maxAmountUsd.toLocaleString('en-US')} USD.`
+            );
             return;
           }
           if (parsed > app.requestedAmount) {
-            setActionFeedback({
-              type: 'error',
-              message: `Final approved amount cannot exceed the applicant's requested amount (${formatUsd(app.requestedAmount)}).`,
-            });
-            setIsSubmitting(false);
+            setModalError(
+              `Final approved amount cannot exceed the applicant's requested amount (${formatUsd(app.requestedAmount)}).`
+            );
             return;
           }
           approvedAmount = Number(parsed.toFixed(2));
         }
 
         if (type === 'REJECT' && rejectionReasonInput.trim().length < 5) {
-          setActionFeedback({
-            type: 'error',
-            message: 'A clear, non-empty rejection reason (at least 5 characters) is required.',
-          });
-          setIsSubmitting(false);
+          setModalError('A clear, non-empty rejection reason (at least 5 characters) is required.');
           return;
         }
 
@@ -361,6 +442,7 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
         if (inspectApp?.id === app.id) {
           setInspectApp(res.application);
         }
+        setModalError(null);
         setActionModal(null);
         await loadGrantQueue();
         if (res.creditedNow) {
@@ -372,10 +454,14 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
           paymentStatus: type,
           reviewNotes: reviewNotesInput.trim() || undefined,
         });
-        setActionFeedback({ type: 'success', message: res.message });
+        setActionFeedback({
+          type: 'success',
+          message: res.message,
+        });
         if (inspectApp?.id === app.id) {
           setInspectApp(res.application);
         }
+        setModalError(null);
         setActionModal(null);
         await loadGrantQueue();
         if (res.creditedNow) {
@@ -384,11 +470,9 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
         onRefreshData?.();
       }
     } catch (err: any) {
-      setActionFeedback({
-        type: 'error',
-        message: err?.message || 'Unable to complete action.',
-      });
+      setModalError(err?.message || 'Unable to complete action.');
     } finally {
+      submittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -413,7 +497,7 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
 
         <button
           type="button"
-          onClick={loadGrantQueue}
+          onClick={() => loadGrantQueue()}
           disabled={isLoading}
           className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-60 self-start sm:self-auto"
         >
@@ -631,32 +715,63 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
       </div>
 
       {/* Summary Counters */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        <div className="p-4 rounded-2xl bg-white border border-slate-200 shadow-xs">
-          <div className="text-[11px] font-bold uppercase text-slate-500">Total Applications</div>
-          <div className="text-2xl font-black font-mono text-slate-950 mt-1">{summary.total}</div>
-        </div>
-        <div className="p-4 rounded-2xl bg-amber-50/70 border border-amber-200 shadow-xs">
-          <div className="text-[11px] font-bold uppercase text-amber-800">Pending Review</div>
-          <div className="text-2xl font-black font-mono text-amber-950 mt-1">{summary.pendingReview}</div>
-        </div>
-        <div className="p-4 rounded-2xl bg-sky-50/70 border border-sky-200 shadow-xs">
-          <div className="text-[11px] font-bold uppercase text-sky-800">Under Review</div>
-          <div className="text-2xl font-black font-mono text-sky-950 mt-1">{summary.underReview}</div>
-        </div>
-        <div className="p-4 rounded-2xl bg-emerald-50/70 border border-emerald-200 shadow-xs">
-          <div className="text-[11px] font-bold uppercase text-emerald-800">Approved</div>
-          <div className="text-2xl font-black font-mono text-emerald-950 mt-1">{summary.approved}</div>
-        </div>
-        <div className="p-4 rounded-2xl bg-rose-50/70 border border-rose-200 shadow-xs">
-          <div className="text-[11px] font-bold uppercase text-rose-800">Rejected</div>
-          <div className="text-2xl font-black font-mono text-rose-950 mt-1">{summary.rejected}</div>
-        </div>
-        <div className="p-4 rounded-2xl bg-emerald-900 text-white border border-emerald-800 shadow-xs">
-          <div className="text-[11px] font-bold uppercase text-emerald-200">Paid Applications</div>
-          <div className="text-2xl font-black font-mono text-white mt-1">{summary.paid}</div>
-        </div>
-      </div>
+      {(() => {
+        const isPageOnlySummary = summaryScope !== 'COMPLETE';
+        const scopeLabelSuffix = isPageOnlySummary ? ' (Current Page)' : '';
+        return (
+          <div className="space-y-2">
+            {isPageOnlySummary && (
+              <div
+                role="status"
+                className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs font-medium flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <span>
+                  <strong className="font-bold">Current-page counts only:</strong> Complete filtered totals are temporarily unavailable. Figures below reflect only the loaded application page(s), not all matching grant records.
+                </span>
+              </div>
+            )}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+              <div className="p-4 rounded-2xl bg-white border border-slate-200 shadow-xs">
+                <div className="text-[11px] font-bold uppercase text-slate-500">
+                  {isPageOnlySummary ? 'Applications Shown' : 'Total Applications'}
+                </div>
+                <div className="text-2xl font-black font-mono text-slate-950 mt-1">{summary.total}</div>
+              </div>
+              <div className="p-4 rounded-2xl bg-amber-50/70 border border-amber-200 shadow-xs">
+                <div className="text-[11px] font-bold uppercase text-amber-800">
+                  {`Pending Review${scopeLabelSuffix}`}
+                </div>
+                <div className="text-2xl font-black font-mono text-amber-950 mt-1">{summary.pendingReview}</div>
+              </div>
+              <div className="p-4 rounded-2xl bg-sky-50/70 border border-sky-200 shadow-xs">
+                <div className="text-[11px] font-bold uppercase text-sky-800">
+                  {`Under Review${scopeLabelSuffix}`}
+                </div>
+                <div className="text-2xl font-black font-mono text-sky-950 mt-1">{summary.underReview}</div>
+              </div>
+              <div className="p-4 rounded-2xl bg-emerald-50/70 border border-emerald-200 shadow-xs">
+                <div className="text-[11px] font-bold uppercase text-emerald-800">
+                  {`Approved${scopeLabelSuffix}`}
+                </div>
+                <div className="text-2xl font-black font-mono text-emerald-950 mt-1">{summary.approved}</div>
+              </div>
+              <div className="p-4 rounded-2xl bg-rose-50/70 border border-rose-200 shadow-xs">
+                <div className="text-[11px] font-bold uppercase text-rose-800">
+                  {`Rejected${scopeLabelSuffix}`}
+                </div>
+                <div className="text-2xl font-black font-mono text-rose-950 mt-1">{summary.rejected}</div>
+              </div>
+              <div className="p-4 rounded-2xl bg-emerald-900 text-white border border-emerald-800 shadow-xs">
+                <div className="text-[11px] font-bold uppercase text-emerald-200">
+                  {isPageOnlySummary ? 'Paid (Current Page)' : 'Paid Applications'}
+                </div>
+                <div className="text-2xl font-black font-mono text-white mt-1">{summary.paid}</div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Feedback & Errors */}
       {loadError && (
@@ -878,11 +993,12 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
                             </button>
                           )}
 
-                          {(app.status === 'APPROVED' || app.status === 'PAYMENT_PROCESSING') && (
+                          {(app.status === 'APPROVED' || app.status === 'PAYMENT_PROCESSING') && !app.credited && (
                             <button
                               type="button"
+                              disabled={isSubmitting}
                               onClick={() => openActionModal('PAID', app)}
-                              className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-amber-300 font-bold cursor-pointer"
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 disabled:cursor-not-allowed text-amber-300 font-bold cursor-pointer"
                             >
                               Disburse &amp; Mark Paid
                             </button>
@@ -894,6 +1010,30 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
                 })}
               </tbody>
             </table>
+            <div className="px-4 py-3 border-t border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="text-xs font-semibold text-slate-600">
+                Showing {filteredApplications.length} of {applications.length} loaded application{applications.length === 1 ? '' : 's'}
+                {!hasMore && applications.length > 0 ? ' • End of records' : ''}
+              </div>
+              <div className="flex flex-col sm:items-end gap-1.5">
+                {loadMoreError && (
+                  <div className="text-xs font-semibold text-rose-700" role="alert">
+                    {loadMoreError}
+                  </div>
+                )}
+                {hasMore && (
+                  <button
+                    type="button"
+                    disabled={isLoadingMore}
+                    onClick={handleLoadMoreGrants}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    {isLoadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {isLoadingMore ? 'Loading More...' : 'Load More Applications'}
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         )}
       </div>
@@ -1056,8 +1196,9 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
               </div>
               <button
                 type="button"
-                onClick={() => setActionModal(null)}
-                className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                disabled={isSubmitting}
+                onClick={closeActionModal}
+                className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1085,17 +1226,65 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
                   </p>
                 </div>
 
-                {!fundingReserve?.fundingAuthorized && (
-                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-[11px] text-amber-950 font-semibold flex items-start gap-2">
-                    <Banknote className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                    <span>
-                      Funding Protection: Because verified grant funding reserve is currently $0.00, this approval will hold in{' '}
-                      <strong>Approved (Awaiting Authorized Funding)</strong> without crediting unverified funds.
-                    </span>
-                  </div>
-                )}
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-[11px] text-amber-950 font-semibold flex items-start gap-2">
+                  <Banknote className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <span>
+                    Two-Stage Control: Approving records the approved amount and sets the status to{' '}
+                    <strong>Approved</strong> without crediting the customer balance yet. Funds are only credited when you execute{' '}
+                    <strong>Disburse &amp; Mark Paid</strong>.
+                  </span>
+                </div>
               </div>
             )}
+
+            {actionModal.type === 'PAID' && (() => {
+              const targetAmt = Number(actionModal.app.approvedAmount ?? 0);
+              const hasValidAmt = Number.isFinite(targetAmt) && targetAmt >= MONVERA_GRANT_PROGRAMME_CONFIG.minAmountUsd;
+              const reserveAuthorized = fundingReserve?.fundingAuthorized === true;
+              const reserveBal = Number(fundingReserve?.availableBalance ?? 0);
+              const reserveSufficient = reserveAuthorized && hasValidAmt && reserveBal >= targetAmt;
+              return (
+                <div className="space-y-3 text-xs">
+                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-600">Approved Amount to Credit:</span>
+                      <span className="font-mono font-black text-emerald-700">
+                        {formatUsd(actionModal.app.approvedAmount)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-600">Destination Account:</span>
+                      <span className="font-mono font-bold text-slate-900">
+                        MVB •••• {actionModal.app.permanentAccountNumber.slice(-4)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-600">Funding Reserve:</span>
+                      <span className={`font-mono font-bold ${reserveSufficient ? 'text-emerald-700' : 'text-rose-700'}`}>
+                        {formatUsd(reserveBal)} ({reserveAuthorized ? 'AUTHORIZED' : 'NOT AUTHORIZED'})
+                      </span>
+                    </div>
+                  </div>
+                  {!hasValidAmt ? (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 font-semibold">
+                      This application does not have a valid approved amount to disburse.
+                    </div>
+                  ) : !reserveAuthorized ? (
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 font-semibold">
+                      Disbursement blocked: the grant funding reserve is not currently authorized. Provision and authorize the reserve before disbursing.
+                    </div>
+                  ) : !reserveSufficient ? (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 font-semibold">
+                      Disbursement blocked: reserve balance ({formatUsd(reserveBal)}) is lower than the approved amount ({formatUsd(targetAmt)}).
+                    </div>
+                  ) : (
+                    <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-950 font-semibold">
+                      This will atomically debit {formatUsd(targetAmt)} from the authorized reserve, credit the customer&apos;s MONVERA checking account, persist the ledger entry, and notify the customer.
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {actionModal.type === 'REJECT' && (
               <div className="space-y-1.5">
@@ -1129,24 +1318,25 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
               />
             </div>
 
-            {actionFeedback?.type === 'error' && (
+            {modalError && (
               <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold">
-                {actionFeedback.message}
+                {modalError}
               </div>
             )}
 
             <div className="flex items-center justify-end gap-2.5 pt-2">
               <button
                 type="button"
-                onClick={() => setActionModal(null)}
-                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"
+                disabled={isSubmitting}
+                onClick={closeActionModal}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-800 text-xs font-bold cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={isSubmitting}
-                className={`px-5 py-2.5 rounded-xl text-xs font-black text-white cursor-pointer disabled:opacity-60 ${
+                className={`px-5 py-2.5 rounded-xl text-xs font-black text-white cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                   actionModal.type === 'REJECT'
                     ? 'bg-rose-600 hover:bg-rose-700'
                     : actionModal.type === 'APPROVE' || actionModal.type === 'PAID'
@@ -1154,7 +1344,13 @@ export const AdminGrantApplicationsView: React.FC<AdminGrantApplicationsViewProp
                     : 'bg-slate-900 hover:bg-slate-800'
                 }`}
               >
-                {isSubmitting ? 'Processing...' : 'Confirm Decision'}
+                {isSubmitting
+                  ? actionModal.type === 'PAID'
+                    ? 'Disbursing...'
+                    : 'Processing...'
+                  : actionModal.type === 'PAID'
+                  ? 'Confirm Disbursement'
+                  : 'Confirm Decision'}
               </button>
             </div>
           </form>

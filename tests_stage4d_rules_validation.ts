@@ -175,22 +175,25 @@ class FirestoreRulesSimulator {
     return notifData.userId === auth.uid;
   }
 
-  canCreateNotification(auth: AuthContext | null, newNotifData: Record<string, any>): boolean {
-    if (this.isAdmin(auth)) return true;
-    if (!this.isSignedIn(auth) || !auth) return false;
-    return newNotifData.userId === auth.uid;
+  canCreateNotification(auth: AuthContext | null, _newNotifData: Record<string, any>): boolean {
+    return this.isAdmin(auth);
   }
 
   canUpdateNotification(auth: AuthContext | null, existingNotif: Record<string, any>, newNotifData: Record<string, any>): boolean {
     if (this.isAdmin(auth)) return true;
     if (!this.isSignedIn(auth) || !auth) return false;
-    return existingNotif.userId === auth.uid && newNotifData.userId === auth.uid;
+    if (existingNotif.userId !== auth.uid || newNotifData.userId !== auth.uid) return false;
+    const allKeys = new Set([...Object.keys(existingNotif), ...Object.keys(newNotifData)]);
+    for (const key of allKeys) {
+      if (existingNotif[key] !== newNotifData[key] && key !== 'read' && key !== 'readAt') {
+        return false;
+      }
+    }
+    return true;
   }
 
-  canDeleteNotification(auth: AuthContext | null, notifData: Record<string, any>): boolean {
-    if (this.isAdmin(auth)) return true;
-    if (!this.isSignedIn(auth) || !auth) return false;
-    return notifData.userId === auth.uid;
+  canDeleteNotification(auth: AuthContext | null, _notifData: Record<string, any>): boolean {
+    return this.isAdmin(auth);
   }
 
   // --- 7. SUPPORT MESSAGES COLLECTION ---
@@ -380,10 +383,12 @@ async function runStage4dRulesTests() {
   assert.strictEqual(sim.canCreateCard(customerA, { userId: 'user_cust_A', cardType: 'VIRTUAL' }), true, 'Create own card');
   assert.strictEqual(sim.canUpdateCard(customerA, { userId: 'user_cust_A', status: 'ACTIVE' }, { userId: 'user_cust_A', status: 'FROZEN' }), true, 'Toggle own card freeze');
 
-  // F. Manage own notifications
+  // F. Manage own notifications (read & mark read/readAt only; client create/delete/tamper denied)
   assert.strictEqual(sim.canReadNotification(customerA, { userId: 'user_cust_A' }), true, 'Read own notif');
+  assert.strictEqual(sim.canCreateNotification(customerA, { userId: 'user_cust_A', title: 'Forged' }), false, 'Client cannot forge own notif');
   assert.strictEqual(sim.canUpdateNotification(customerA, { userId: 'user_cust_A', read: false }, { userId: 'user_cust_A', read: true }), true, 'Mark notif as read');
-  assert.strictEqual(sim.canDeleteNotification(customerA, { userId: 'user_cust_A' }), true, 'Dismiss own notif');
+  assert.strictEqual(sim.canUpdateNotification(customerA, { userId: 'user_cust_A', read: false, message: 'Original' }, { userId: 'user_cust_A', read: true, message: 'Tampered' }), false, 'Client cannot tamper notification message');
+  assert.strictEqual(sim.canDeleteNotification(customerA, { userId: 'user_cust_A' }), false, 'Client cannot delete notification');
 
   // G. Submit loan application in PENDING state
   const legitimateLoanApp = sim.canCreateLoan(customerA, {

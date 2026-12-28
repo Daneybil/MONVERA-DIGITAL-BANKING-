@@ -4,12 +4,14 @@ import type {
   GrantApplicationCustomerView,
   GrantApplicationAdminView,
   GrantAdminSummaryCounts,
+  GrantAdminSummaryScope,
   GrantFundingReserveSummary,
   GrantReserveLedgerEntry,
   AdminGrantReserveProvisionPayload,
   CreateGrantApplicationPayload,
   AdminGrantReviewPayload,
   AdminGrantPaymentStatusPayload,
+  GrantEligibilityStatus,
 } from '../types/grant';
 
 async function fetchGrantWithAuthRetry(
@@ -110,8 +112,10 @@ export function normalizeMyGrantApplicationsResponse(
 ): {
   success: boolean;
   applications: GrantApplicationCustomerView[];
+  eligibility?: GrantEligibilityStatus;
 } {
   let applications: unknown;
+  let eligibility: GrantEligibilityStatus | undefined;
 
   if (Array.isArray(parsed)) {
     applications = parsed;
@@ -129,6 +133,39 @@ export function normalizeMyGrantApplicationsResponse(
     } else if (Array.isArray(obj.data)) {
       applications = obj.data;
     }
+
+    const rawElig =
+      obj.eligibility && typeof obj.eligibility === 'object' && !Array.isArray(obj.eligibility)
+        ? (obj.eligibility as Record<string, unknown>)
+        : obj.data &&
+            typeof obj.data === 'object' &&
+            !Array.isArray(obj.data) &&
+            (obj.data as Record<string, unknown>).eligibility &&
+            typeof (obj.data as Record<string, unknown>).eligibility === 'object'
+          ? ((obj.data as Record<string, unknown>).eligibility as Record<string, unknown>)
+          : undefined;
+
+    if (
+      rawElig &&
+      typeof rawElig.canApply === 'boolean' &&
+      typeof rawElig.permanentlyIneligible === 'boolean' &&
+      typeof rawElig.reasonCode === 'string'
+    ) {
+      eligibility = {
+        canApply: rawElig.canApply,
+        reasonCode: rawElig.reasonCode as GrantEligibilityStatus['reasonCode'],
+        permanentlyIneligible: rawElig.permanentlyIneligible,
+        message: typeof rawElig.message === 'string' ? rawElig.message : null,
+        blockingApplicationId:
+          typeof rawElig.blockingApplicationId === 'string' ? rawElig.blockingApplicationId : null,
+        blockingReferenceNumber:
+          typeof rawElig.blockingReferenceNumber === 'string' ? rawElig.blockingReferenceNumber : null,
+        rejectedCount: typeof rawElig.rejectedCount === 'number' ? rawElig.rejectedCount : 0,
+        unclassifiedRecordIds: Array.isArray(rawElig.unclassifiedRecordIds)
+          ? rawElig.unclassifiedRecordIds.filter((id): id is string => typeof id === 'string')
+          : [],
+      };
+    }
   }
 
   if (
@@ -143,6 +180,7 @@ export function normalizeMyGrantApplicationsResponse(
   return {
     success: true,
     applications: applications as GrantApplicationCustomerView[],
+    eligibility,
   };
 }
 
@@ -160,6 +198,7 @@ export const grantApi = {
   async getMyGrantApplications(): Promise<{
     success: boolean;
     applications: GrantApplicationCustomerView[];
+    eligibility?: GrantEligibilityStatus;
   }> {
     const res = await fetchGrantWithAuthRetry('/api/grants/my-applications', getCustomerAuthHeaders, {
       method: 'GET',
@@ -180,14 +219,45 @@ export const grantApi = {
     return parseGrantJsonResponse(res, 'load grant application details');
   },
 
-  async getAdminGrantApplications(): Promise<{
+  async getAdminGrantApplications(params?: {
+    limit?: number;
+    cursor?: string | null;
+    status?: string;
+    paymentStatus?: string;
+    reserveLedgerLimit?: number;
+  }): Promise<{
     success: boolean;
     applications: GrantApplicationAdminView[];
     summary: GrantAdminSummaryCounts;
+    summaryScope?: GrantAdminSummaryScope;
     fundingReserve: GrantFundingReserveSummary;
     reserveHistory?: GrantReserveLedgerEntry[];
+    pagination?: {
+      limit: number;
+      returned: number;
+      hasMore: boolean;
+      nextCursor: string | null;
+    };
   }> {
-    const res = await fetchGrantWithAuthRetry('/api/admin/grants', getAuthHeaders, {
+    const query = new URLSearchParams();
+    if (params?.limit !== undefined && Number.isFinite(params.limit)) {
+      query.set('limit', String(params.limit));
+    }
+    if (params?.cursor) {
+      query.set('cursor', params.cursor);
+    }
+    if (params?.status) {
+      query.set('status', params.status);
+    }
+    if (params?.paymentStatus) {
+      query.set('paymentStatus', params.paymentStatus);
+    }
+    if (params?.reserveLedgerLimit !== undefined && Number.isFinite(params.reserveLedgerLimit)) {
+      query.set('reserveLedgerLimit', String(params.reserveLedgerLimit));
+    }
+    const qs = query.toString();
+    const url = qs ? `/api/admin/grants?${qs}` : '/api/admin/grants';
+    const res = await fetchGrantWithAuthRetry(url, getAuthHeaders, {
       method: 'GET',
     });
     return parseGrantJsonResponse(res, 'load grant applications');

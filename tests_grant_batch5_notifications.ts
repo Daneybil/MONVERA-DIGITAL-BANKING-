@@ -642,7 +642,7 @@ async function runTests() {
       1
     );
 
-    // Path B: Immediate funded APPROVE -> PAID atomic transaction
+    // Path B: Funded reserve — Stage 1 APPROVE records APPROVED without auto-crediting; Stage 2 PAID credits atomically
     const app2 = await createGrantApplication(
       {
         authenticatedUid: 'cust_b5_d2',
@@ -654,11 +654,23 @@ async function runTests() {
       },
       deps
     );
-    const immediatePaid = await reviewGrantApplication(
+    const stage1Approved = await reviewGrantApplication(
       {
         grantId: app2.id,
         adminUid: 'admin_1',
         payload: { decision: 'APPROVE', approvedAmount: 9000 },
+      },
+      deps
+    );
+    assert.equal(stage1Approved.creditedNow, false);
+    assert.equal(stage1Approved.application.status, 'APPROVED');
+    assert.equal(fs._getCol('accounts').get('cust_b5_d2')!.checkingBalance, 250);
+
+    const immediatePaid = await updateGrantPaymentStatus(
+      {
+        grantId: app2.id,
+        adminUid: 'admin_1',
+        payload: { paymentStatus: 'PAID' },
       },
       deps
     );
@@ -672,12 +684,12 @@ async function runTests() {
     assert.ok(disb2List[0].message.includes('Hello Noah Patel,'));
     assert.ok(disb2List[0].message.includes('$9,000.00 USD'));
     assert.ok(disb2List[0].message.includes('successfully completed and credited'));
-    // Must NOT also emit contradictory "you will receive another notification once disbursed"
+    // Stage 1 emitted GRANT_APPROVED before disbursement (no credit claimed); Stage 2 emitted GRANT_DISBURSEMENT
     assert.equal(
       capturedNotifications.filter(
         (n) => n.userId === 'cust_b5_d2' && n.metadata?.eventType === 'GRANT_APPROVED'
       ).length,
-      0
+      1
     );
 
     const outbox2 = (
@@ -691,7 +703,7 @@ async function runTests() {
     assert.ok(outbox2!.payload.body.includes(immediatePaid.application.paymentReference!));
     assert.ok(outbox2!.payload.body.endsWith('Thank you for choosing MONVERA.'));
 
-    console.log('✓ 4. Grant disbursed notification: both PAID paths, processing/reserve/commit-fail/duplicate guards, zero contradictory approval msg');
+    console.log('✓ 4. Grant disbursed notification: two-stage APPROVE -> PAID separation, processing/reserve/commit-fail/duplicate guards verified');
   }
 
   // 5. Notification failure resilience: does NOT roll back committed grant approval or disbursement
@@ -715,18 +727,26 @@ async function runTests() {
     const storedApp = fs._getCol(GRANT_COLLECTION).get(app.id);
     assert.equal(storedApp?.status, 'PENDING_REVIEW');
 
-    const res = await reviewGrantApplication(
+    const approveRes = await reviewGrantApplication(
       { grantId: app.id, adminUid: 'admin_1', payload: { decision: 'APPROVE', approvedAmount: 5000 } },
+      deps
+    );
+    assert.equal(approveRes.creditedNow, false);
+    assert.equal(approveRes.application.status, 'APPROVED');
+    assert.equal(fs._getCol('accounts').get('cust_b5_res')!.checkingBalance, 300);
+
+    const res = await updateGrantPaymentStatus(
+      { grantId: app.id, adminUid: 'admin_1', payload: { paymentStatus: 'PAID' } },
       deps
     );
     assert.equal(res.creditedNow, true);
     assert.equal(fs._getCol('accounts').get('cust_b5_res')!.checkingBalance, 5300);
 
-    // Durable outbox event is STILL persisted as PENDING for later delivery/retry
+    // Durable outbox events are STILL persisted as PENDING for later delivery/retry
     const outboxDocs = (
       Array.from(fs._getCol(NOTIFICATION_OUTBOX_COLLECTION).values()) as Record<string, any>[]
     ).filter((d) => d.userId === 'cust_b5_res');
-    assert.equal(outboxDocs.length, 2); // SUBMITTED + MONEY_RECEIVED
+    assert.equal(outboxDocs.length, 3); // SUBMITTED + APPROVED + MONEY_RECEIVED
     assert.ok(outboxDocs.every((d) => d.status === 'PENDING'));
 
     console.log('✓ 5. Notification dispatch failure never rolls back grant commit; outbox stays durable PENDING');

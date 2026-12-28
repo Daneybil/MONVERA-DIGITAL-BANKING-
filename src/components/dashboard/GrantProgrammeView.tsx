@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
   ArrowLeft,
@@ -19,10 +19,17 @@ import { useAuth } from '../../context/AuthContext';
 import { CountrySelector } from '../common/CountrySelector';
 import { grantApi } from '../../services/grantApi';
 import {
+  applyFormattedAmountChange,
+  formatAmountWithCommas,
+  parseFormattedAmount,
+  resolveCommaNavigationDeletion,
+} from '../../utils/amountFormatting';
+import {
   MONVERA_GRANT_PROGRAMME_CONFIG,
   type GrantApplicationCustomerView,
   type GrantApplicationStatus,
   type GrantDebitCardNetwork,
+  type GrantEligibilityStatus,
   type GrantPaymentStatus,
 } from '../../types/grant';
 
@@ -233,6 +240,7 @@ export const GrantProgrammeView: React.FC = () => {
   const { currentUser, setCurrentView, refreshBalance } = useAuth();
 
   const [applications, setApplications] = useState<GrantApplicationCustomerView[]>([]);
+  const [eligibility, setEligibility] = useState<GrantEligibilityStatus | null>(null);
   const [isLoadingApps, setIsLoadingApps] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -257,6 +265,8 @@ export const GrantProgrammeView: React.FC = () => {
   const [phone, setPhone] = useState<string>(currentUser?.phone || '');
   const [residentialAddress, setResidentialAddress] = useState<string>(initialAddress);
   const [requestedAmount, setRequestedAmount] = useState<string>('5000');
+  const grantAmountInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingGrantCaretRef = useRef<number | null>(null);
   const [purpose, setPurpose] = useState<string>('');
   const [explanation, setExplanation] = useState<string>('');
   const [hasSupportedDebitCard, setHasSupportedDebitCard] = useState<boolean>(false);
@@ -279,6 +289,19 @@ export const GrantProgrammeView: React.FC = () => {
     if (!residentialAddress && initialAddress) setResidentialAddress(initialAddress);
   }, [initialName, initialAddress, currentUser]);
 
+  const formattedRequestedAmount = useMemo(
+    () => formatAmountWithCommas(requestedAmount),
+    [requestedAmount]
+  );
+
+  useLayoutEffect(() => {
+    if (pendingGrantCaretRef.current !== null && grantAmountInputRef.current) {
+      const nextCaret = pendingGrantCaretRef.current;
+      pendingGrantCaretRef.current = null;
+      grantAmountInputRef.current.setSelectionRange(nextCaret, nextCaret);
+    }
+  });
+
   const fetchMyApplications = async () => {
     setIsLoadingApps(true);
     setLoadError(null);
@@ -286,6 +309,7 @@ export const GrantProgrammeView: React.FC = () => {
       const res = await grantApi.getMyGrantApplications();
       const apps = res.applications || [];
       setApplications(apps);
+      setEligibility(res.eligibility ?? null);
       if (apps.some((a) => a.credited)) {
         refreshBalance().catch(() => {});
       }
@@ -308,7 +332,16 @@ export const GrantProgrammeView: React.FC = () => {
     );
   }, [applications]);
 
-  const canSubmitNewApplication = !activeOrPaidApplication;
+  const approvedOrPaidApplication = useMemo(() => {
+    return applications.find((a) => ['APPROVED', 'PAYMENT_PROCESSING', 'PAID'].includes(a.status));
+  }, [applications]);
+
+  const isPermanentlyIneligible = Boolean(
+    eligibility ? eligibility.permanentlyIneligible : approvedOrPaidApplication
+  );
+  const hasVerifiedEligibility = eligibility !== null || (!isLoadingApps && !loadError);
+  const canSubmitNewApplication =
+    hasVerifiedEligibility && (eligibility ? eligibility.canApply : !activeOrPaidApplication);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -346,7 +379,7 @@ export const GrantProgrammeView: React.FC = () => {
       return;
     }
 
-    const parsedAmount = Number(requestedAmount);
+    const parsedAmount = parseFormattedAmount(requestedAmount);
     if (
       !Number.isFinite(parsedAmount) ||
       parsedAmount < MONVERA_GRANT_PROGRAMME_CONFIG.minAmountUsd ||
@@ -407,6 +440,7 @@ export const GrantProgrammeView: React.FC = () => {
       window.dispatchEvent(new CustomEvent('monvera_grant_updated'));
     } catch (err: any) {
       setSubmitError(err?.message || 'Unable to submit your grant application. Please review your details and retry.');
+      fetchMyApplications().catch(() => {});
     } finally {
       setIsSubmitting(false);
     }
@@ -710,7 +744,23 @@ export const GrantProgrammeView: React.FC = () => {
       </section>
 
       {/* Application Form */}
-      {canSubmitNewApplication ? (
+      {isLoadingApps && !eligibility ? (
+        <section
+          id="grant-eligibility-loading"
+          className="p-6 rounded-3xl bg-slate-50 border border-slate-300 text-xs sm:text-sm text-slate-700 font-semibold flex items-center gap-3"
+        >
+          <Clock className="w-5 h-5 text-slate-600 shrink-0" />
+          <span>Verifying your grant application eligibility...</span>
+        </section>
+      ) : !hasVerifiedEligibility ? (
+        <section
+          id="grant-eligibility-unavailable"
+          className="p-6 rounded-3xl bg-amber-50 border border-amber-300 text-xs sm:text-sm text-amber-950 font-semibold flex items-center gap-3"
+        >
+          <AlertCircle className="w-5 h-5 text-amber-700 shrink-0" />
+          <span>Unable to verify your grant eligibility right now. Please refresh status before submitting an application.</span>
+        </section>
+      ) : canSubmitNewApplication ? (
         <section className="rounded-3xl bg-white border-2 border-slate-300 shadow-md p-6 sm:p-8 space-y-6">
           <div className="border-b border-slate-200 pb-4 space-y-1">
             <h2 className="text-xl sm:text-2xl font-black text-slate-950">
@@ -813,14 +863,38 @@ export const GrantProgrammeView: React.FC = () => {
                   Requested Grant Amount (USD) <span className="text-rose-600">*</span>
                 </label>
                 <input
+                  ref={grantAmountInputRef}
                   id="grant-amount"
-                  type="number"
+                  type="text"
+                  inputMode="decimal"
+                  autoComplete="off"
                   min={MONVERA_GRANT_PROGRAMME_CONFIG.minAmountUsd}
                   max={MONVERA_GRANT_PROGRAMME_CONFIG.maxAmountUsd}
-                  step="0.01"
                   required
-                  value={requestedAmount}
-                  onChange={(e) => setRequestedAmount(e.target.value)}
+                  placeholder="5,000"
+                  value={formattedRequestedAmount}
+                  onKeyDown={(e) => {
+                    const inputEl = e.currentTarget;
+                    const res = resolveCommaNavigationDeletion(
+                      formattedRequestedAmount,
+                      inputEl.selectionStart ?? formattedRequestedAmount.length,
+                      inputEl.selectionEnd ?? formattedRequestedAmount.length,
+                      e.key
+                    );
+                    if (res) {
+                      e.preventDefault();
+                      pendingGrantCaretRef.current = res.caretPosition;
+                      setRequestedAmount(res.rawValue);
+                    }
+                  }}
+                  onChange={(e) => {
+                    const res = applyFormattedAmountChange(
+                      e.target.value,
+                      e.target.selectionStart
+                    );
+                    pendingGrantCaretRef.current = res.caretPosition;
+                    setRequestedAmount(res.rawValue);
+                  }}
                   className="w-full px-4 py-2.5 rounded-xl border border-slate-300 text-sm font-mono font-bold text-slate-950 focus:outline-none focus:ring-2 focus:ring-emerald-600"
                 />
                 <p className="text-[11px] text-slate-500 font-medium tabular-nums">
@@ -1008,11 +1082,33 @@ export const GrantProgrammeView: React.FC = () => {
             </div>
           </form>
         </section>
+      ) : isPermanentlyIneligible ? (
+        <section
+          id="grant-permanent-ineligibility-notice"
+          className="p-6 rounded-3xl bg-slate-50 border border-slate-300 text-xs sm:text-sm text-slate-800 font-semibold flex items-start gap-3"
+        >
+          <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <div className="font-black text-slate-950">Grant Eligibility Complete</div>
+            <p className="font-medium text-slate-700 leading-relaxed">
+              {eligibility?.message ||
+                `You have already received grant approval${
+                  approvedOrPaidApplication?.referenceNumber
+                    ? ` (${approvedOrPaidApplication.referenceNumber})`
+                    : ''
+                } under this programme and are not eligible to submit another grant application.`}
+            </p>
+          </div>
+        </section>
       ) : (
-        <section className="p-6 rounded-3xl bg-slate-50 border border-slate-300 text-xs sm:text-sm text-slate-700 font-semibold flex items-center gap-3">
+        <section
+          id="grant-active-application-notice"
+          className="p-6 rounded-3xl bg-slate-50 border border-slate-300 text-xs sm:text-sm text-slate-700 font-semibold flex items-center gap-3"
+        >
           <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0" />
           <span>
-            You currently have an application on file ({activeOrPaidApplication?.referenceNumber}). Multiple simultaneous active applications are not permitted.
+            {eligibility?.message ||
+              `You currently have an application on file (${activeOrPaidApplication?.referenceNumber}). Multiple simultaneous active applications are not permitted.`}
           </span>
         </section>
       )}

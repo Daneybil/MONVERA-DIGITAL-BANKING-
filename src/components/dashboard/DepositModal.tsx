@@ -1,8 +1,13 @@
-import React, { useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { api } from '../../services/api';
 import { auth } from '../../services/firebase';
 import { validateUsdDepositAmount, MIN_USD_DEPOSIT_DOLLARS } from '../../utils/depositValidation';
+import {
+  applyFormattedAmountChange,
+  formatAmountWithCommas,
+  resolveCommaNavigationDeletion,
+} from '../../utils/amountFormatting';
 import confetti from 'canvas-confetti';
 import {
   X,
@@ -26,10 +31,22 @@ export const DepositModal: React.FC = () => {
   const [depositMethod, setDepositMethod] = useState<'CARD' | 'CRYPTO_WALLET'>('CARD');
   const [destinationAccount, setDestinationAccount] = useState<'CHECKING' | 'SAVINGS'>('CHECKING');
   const [amount, setAmount] = useState<string>('5000');
+  const depositAmountInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingDepositCaretRef = useRef<number | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isSuccess, setIsSuccess] = useState(false);
   const [paymentRef, setPaymentRef] = useState<string | null>(null);
+
+  const formattedInputAmount = formatAmountWithCommas(amount);
+
+  useLayoutEffect(() => {
+    if (pendingDepositCaretRef.current !== null && depositAmountInputRef.current) {
+      const nextCaret = pendingDepositCaretRef.current;
+      pendingDepositCaretRef.current = null;
+      depositAmountInputRef.current.setSelectionRange(nextCaret, nextCaret);
+    }
+  });
 
   if (activeModal !== 'deposit' || !currentUser) return null;
 
@@ -262,15 +279,37 @@ export const DepositModal: React.FC = () => {
                 <div className="relative">
                   <span className="absolute left-5 top-3.5 text-2xl font-black text-slate-400 font-mono">$</span>
                   <input
+                    ref={depositAmountInputRef}
                     id="deposit-amount-input"
-                    type="number"
-                    step="0.01"
+                    type="text"
+                    inputMode="decimal"
+                    autoComplete="off"
                     min={MIN_USD_DEPOSIT_DOLLARS.toFixed(2)}
                     required
                     placeholder="1.00"
-                    value={amount}
+                    value={formattedInputAmount}
+                    onKeyDown={(e) => {
+                      const inputEl = e.currentTarget;
+                      const res = resolveCommaNavigationDeletion(
+                        formattedInputAmount,
+                        inputEl.selectionStart ?? formattedInputAmount.length,
+                        inputEl.selectionEnd ?? formattedInputAmount.length,
+                        e.key
+                      );
+                      if (res) {
+                        e.preventDefault();
+                        pendingDepositCaretRef.current = res.caretPosition;
+                        setAmount(res.rawValue);
+                        if (errorMessage) setErrorMessage(null);
+                      }
+                    }}
                     onChange={(e) => {
-                      setAmount(e.target.value);
+                      const res = applyFormattedAmountChange(
+                        e.target.value,
+                        e.target.selectionStart
+                      );
+                      pendingDepositCaretRef.current = res.caretPosition;
+                      setAmount(res.rawValue);
                       if (errorMessage) setErrorMessage(null);
                     }}
                     className="w-full pl-10 pr-4 py-3.5 text-2xl sm:text-3xl font-black font-mono text-slate-950 rounded-2xl border-2 border-slate-300 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 bg-white"

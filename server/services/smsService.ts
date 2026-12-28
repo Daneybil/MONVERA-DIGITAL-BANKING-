@@ -3,13 +3,16 @@
 
 export interface SmsDispatchParams {
   to: string;
-  type: 'MONEY_RECEIVED' | 'MONEY_SENT' | 'SECURITY' | 'TRANSFER';
+  type: 'MONEY_RECEIVED' | 'MONEY_SENT' | 'SECURITY' | 'TRANSFER' | 'SYSTEM';
   amount?: number;
   senderName?: string;
   recipientName?: string;
   referenceNumber?: string;
   eventKey?: string;
   currency?: string;
+  title?: string;
+  body?: string;
+  description?: string;
   customMessage?: string;
 }
 
@@ -44,28 +47,56 @@ class SmsService {
   }
 
   /**
+   * Build concise, compliant Monvera SMS text without dispatching.
+   */
+  public buildSmsText(params: SmsDispatchParams): string {
+    return this.formatMessage(params);
+  }
+
+  /**
    * Build concise, compliant Monvera SMS message
    */
   private formatMessage(params: SmsDispatchParams): string {
     if (params.customMessage) return params.customMessage;
 
-    const curr = params.currency || 'USD';
-    const currSymbol = curr === 'USD' ? '$' : curr === 'NGN' ? '₦' : `${curr} `;
-    const formattedAmt = params.amount !== undefined
-      ? `${currSymbol}${params.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
+    const curr = (params.currency || 'USD').trim().toUpperCase() || 'USD';
+    const currSymbol = curr === 'USD' ? '$' : curr === 'NGN' ? '₦' : curr === 'EUR' ? '€' : curr === 'GBP' ? '£' : `${curr} `;
+    const hasPositiveAmount = typeof params.amount === 'number' && Number.isFinite(params.amount) && params.amount > 0;
+    const formattedAmt = hasPositiveAmount
+      ? `${currSymbol}${params.amount!.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
       : '';
     const ref = params.referenceNumber || `MV-${Date.now().toString().slice(-6)}`;
+    const senderDisplay = params.senderName || 'MONVERA Digital Banking';
+    const cleanBody =
+      typeof params.body === 'string' && params.body.trim()
+        ? params.body.replace(/\s+/g, ' ').trim()
+        : '';
+    const isGrantContext =
+      String(params.senderName || '').toLowerCase().includes('grant') ||
+      String(params.description || '').toLowerCase().includes('grant') ||
+      String(params.title || '').toLowerCase().includes('grant');
 
     switch (params.type) {
       case 'MONEY_RECEIVED':
-        return `Monvera: Credit alert! You received ${formattedAmt} from ${params.senderName || 'Bennett Johnson'}. Ref: ${ref}. Funds available.`;
+        if (isGrantContext && cleanBody) {
+          return cleanBody;
+        }
+        return `Monvera: Credit alert! You received ${formattedAmt} from ${senderDisplay}. Ref: ${ref}. Funds available.`;
       case 'MONEY_SENT':
       case 'TRANSFER':
         return `Monvera: Debit alert. You sent ${formattedAmt} to ${params.recipientName || 'Monvera Account'}. Ref: ${ref}.`;
       case 'SECURITY':
         return `Monvera Security Alert: New activity or login detected on your account. If this was not you, lock your cards in your dashboard immediately.`;
+      case 'SYSTEM':
+        if (cleanBody) {
+          return cleanBody;
+        }
+        if (params.description && params.description.trim()) {
+          return `MONVERA: ${params.description.trim()}${formattedAmt ? ` Amount: ${formattedAmt} ${curr}.` : ''} Ref: ${ref}.`;
+        }
+        return `MONVERA Digital Banking: ${params.title || 'Account notification'}${formattedAmt ? ` (${formattedAmt} ${curr})` : ''}. Ref: ${ref}.`;
       default:
-        return `Monvera Bank: Account notification for reference ${ref}.`;
+        return `MONVERA Digital Banking: Account notification for reference ${ref}.`;
     }
   }
 

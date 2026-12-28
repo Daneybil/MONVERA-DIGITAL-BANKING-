@@ -18,15 +18,22 @@ import { ArrowLeft } from 'lucide-react';
 
 import { DashboardLayout } from './components/dashboard/DashboardLayout';
 import { DashboardOverview } from './components/dashboard/DashboardOverview';
-import { AccountsView } from './components/dashboard/AccountsView';
-import { TransactionsView } from './components/dashboard/TransactionsView';
-import { InvestmentsView } from './components/dashboard/InvestmentsView';
-import { CardsView } from './components/dashboard/CardsView';
-import { LoansView } from './components/dashboard/LoansView';
-import { ProfileView } from './components/dashboard/ProfileView';
-import { BusinessBankingView } from './components/dashboard/BusinessBankingView';
-import { GrantProgrammeView } from './components/dashboard/GrantProgrammeView';
-import { AdminDashboard } from './components/admin/AdminDashboard';
+
+const AccountsView = React.lazy(() => import('./components/dashboard/AccountsView').then((m) => ({ default: m.AccountsView })));
+const TransactionsView = React.lazy(() => import('./components/dashboard/TransactionsView').then((m) => ({ default: m.TransactionsView })));
+const InvestmentsView = React.lazy(() => import('./components/dashboard/InvestmentsView').then((m) => ({ default: m.InvestmentsView })));
+const CardsView = React.lazy(() => import('./components/dashboard/CardsView').then((m) => ({ default: m.CardsView })));
+const LoansView = React.lazy(() => import('./components/dashboard/LoansView').then((m) => ({ default: m.LoansView })));
+const ProfileView = React.lazy(() => import('./components/dashboard/ProfileView').then((m) => ({ default: m.ProfileView })));
+const BusinessBankingView = React.lazy(() => import('./components/dashboard/BusinessBankingView').then((m) => ({ default: m.BusinessBankingView })));
+const GrantProgrammeView = React.lazy(() => import('./components/dashboard/GrantProgrammeView').then((m) => ({ default: m.GrantProgrammeView })));
+const AdminDashboard = React.lazy(() => import('./components/admin/AdminDashboard').then((m) => ({ default: m.AdminDashboard })));
+
+const ViewFallback: React.FC = () => (
+  <div className="min-h-[40vh] flex items-center justify-center">
+    <div className="w-8 h-8 rounded-full border-2 border-emerald-500 border-t-transparent animate-spin" aria-label="Loading view" />
+  </div>
+);
 
 import { AuthModals } from './components/auth/AuthModals';
 import { LoginPage } from './components/auth/LoginPage';
@@ -321,7 +328,9 @@ const AppContent: React.FC = () => {
   if (currentView === 'admin') {
     return (
       <div className="min-h-screen bg-slate-900 text-slate-100 font-sans selection:bg-emerald-500 selection:text-white w-full max-w-full overflow-x-clip">
-        <AdminDashboard />
+        <React.Suspense fallback={<ViewFallback />}>
+          <AdminDashboard />
+        </React.Suspense>
         {/* Global Modals */}
         <AuthModals />
         <SendMoneyModal />
@@ -374,15 +383,17 @@ const AppContent: React.FC = () => {
   return (
     <>
       <DashboardLayout>
-        {currentView === 'dashboard' && <DashboardOverview />}
-        {currentView === 'accounts' && <AccountsView />}
-        {currentView === 'transactions' && <TransactionsView />}
-        {currentView === 'investments' && <InvestmentsView />}
-        {currentView === 'cards' && <CardsView />}
-        {currentView === 'loans' && <LoansView />}
-        {currentView === 'grants' && <GrantProgrammeView />}
-        {(currentView === 'profile' || currentView === 'security') && <ProfileView />}
-        {currentView === 'business' && <BusinessBankingView />}
+        <React.Suspense fallback={<ViewFallback />}>
+          {currentView === 'dashboard' && <DashboardOverview />}
+          {currentView === 'accounts' && <AccountsView />}
+          {currentView === 'transactions' && <TransactionsView />}
+          {currentView === 'investments' && <InvestmentsView />}
+          {currentView === 'cards' && <CardsView />}
+          {currentView === 'loans' && <LoansView />}
+          {currentView === 'grants' && <GrantProgrammeView />}
+          {(currentView === 'profile' || currentView === 'security') && <ProfileView />}
+          {currentView === 'business' && <BusinessBankingView />}
+        </React.Suspense>
 
         {/* Global Modals */}
         <AuthModals />

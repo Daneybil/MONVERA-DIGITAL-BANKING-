@@ -42,7 +42,7 @@ import {
 } from './src/utils/balancePersistence';
 import { migrateLegacyAccountToUid } from './server/accountMigration';
 import { getStripe, isStripeConfigured } from './server/stripe';
-import { requireFirebaseAuth, optionalFirebaseAuth, requireAdminAuth, isCallerAdministrator, getConfiguredAdminEmails, AuthenticatedRequest, createAdminSessionToken, verifyAdminSessionToken } from './server/authMiddleware';
+import { requireFirebaseAuth, optionalFirebaseAuth, requireAdminAuth, isCallerAdministrator, getConfiguredAdminEmails, AuthenticatedRequest, createAdminSessionToken, verifyAdminSessionToken, isAdminSessionSaltMissingInProduction } from './server/authMiddleware';
 import { adminAuth, adminFirestore, isFirebaseAdminConfigured, getFirebaseAdminDiagnostics } from './server/firebaseAdmin';
 import { executeServerAdminCheckWithdrawal, getAllIssuedChecksAdmin, resolveCustomerPreviewBalanceMetrics } from './server/adminCheckService';
 import {
@@ -87,27 +87,34 @@ import {
 } from './server/firestoreTransactions';
 import { evaluateAndProcessWelcomeReward, getAllWelcomeRewardsAdmin } from './server/welcomeRewardService';
 import { createGrantRouter } from './server/grantRoutes';
+import {
+  createCorsMiddleware,
+  securityHeadersMiddleware,
+  sanitizeKycImageMimeType,
+  isProductionRuntime,
+  defaultAdminLoginRateLimiter,
+  getClientIpAddress,
+  timingSafeSecretCompare,
+  type AdminLoginRateLimiter,
+} from './server/securityMiddleware';
 
 const app = express();
+app.disable('x-powered-by');
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
-// CORS & Preflight handling for browser clients
-app.use((req, res, next) => {
-  const origin = req.headers.origin || '*';
-  res.header('Access-Control-Allow-Origin', origin);
-  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Admin-Session, X-Admin-Console, X-Admin-Email');
-  res.header('Access-Control-Allow-Credentials', 'true');
+// Security headers & explicit trusted-origin CORS middleware
+app.use(securityHeadersMiddleware);
+app.use(createCorsMiddleware());
 
-  if (req.method === 'OPTIONS') {
-    return res.sendStatus(204);
-  }
-  next();
-});
+// Endpoint-specific larger JSON body limits ONLY for legitimate document/media upload routes
+app.use('/api/kyc/submit', express.json({ limit: '25mb' }));
+app.use('/api/support/messages', express.json({ limit: '10mb' }));
+app.use('/api/auth/update-avatar', express.json({ limit: '5mb' }));
 
+// Global bounded JSON body limit for standard banking API routes (preserves rawBody for webhook HMAC checks)
 app.use(
   express.json({
-    limit: '50mb',
+    limit: '2mb',
     verify: (req: any, _res, buf) => {
       if (
         (req.originalUrl && req.originalUrl.startsWith('/api/stripe/webhook')) ||
@@ -120,7 +127,7 @@ app.use(
     },
   })
 );
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
 // Request logging middleware
 app.use((req, res, next) => {
@@ -960,55 +967,87 @@ app.post('/api/user/profile', requireFirebaseAuth, (req: AuthenticatedRequest, r
   handleUpdateUserProfile(req, res)
 );
 
+export interface KycDocumentHandlerDeps {
+  firestore?: typeof adminFirestore;
+  isAdminFn?: typeof isCallerAdministrator;
+}
+
 // --- PROTECTED KYC DOCUMENT INSPECTION ENDPOINT ---
-// Allows authenticated owner and authorized administrators to securely retrieve submitted verification documents
-app.get('/api/kyc/documents/:userId/:docType', optionalFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+// Strictly requires Authorization: Bearer <token> (and X-Admin-Session header for administrators).
+// Query-parameter credentials (?token=, ?adminSession=) are rejected to prevent log/history leakage.
+export async function handleGetKycDocument(
+  req: AuthenticatedRequest,
+  res: Response,
+  deps?: KycDocumentHandlerDeps
+) {
   const { userId, docType } = req.params;
   const callerUid = req.auth?.uid;
-  let isOwner = callerUid && callerUid === userId;
-  let isAdmin = await isCallerAdministrator(callerUid, req.auth?.email, req.auth);
-
-  // Support authenticated admin session from query param or header for <img> tag rendering
-  const queryAdminSession = (req.query.adminSession as string) || (req.headers['x-admin-session'] as string);
-  if (!isAdmin && queryAdminSession) {
-    const verified = verifyAdminSessionToken(queryAdminSession);
-    if (verified.valid) isAdmin = true;
+  if (!callerUid) {
+    return res.status(401).json({
+      error: 'UNAUTHORIZED: Authorization header with a valid Firebase Bearer token is required.',
+    });
   }
 
-  // Support authenticated customer token from query param if <img> tag cannot send Authorization header
-  const queryToken = req.query.token as string;
-  if (!isOwner && queryToken && isFirebaseAdminConfigured()) {
-    try {
-      const decoded = await adminAuth.verifyIdToken(queryToken);
-      if (decoded && decoded.uid === userId) isOwner = true;
-      if (decoded && await isCallerAdministrator(decoded.uid, decoded.email, decoded)) isAdmin = true;
-    } catch {}
+  const allowedDocTypes = new Set(['front', 'back', 'address', 'selfie', 'ssn']);
+  if (!allowedDocTypes.has(String(docType || ''))) {
+    return res.status(400).json({ error: 'Invalid KYC document type requested.' });
   }
+
+  const isAdminCheck = deps?.isAdminFn || isCallerAdministrator;
+  const isOwner = callerUid === userId;
+  const isAdmin = await isAdminCheck(
+    callerUid,
+    req.auth?.email,
+    req.auth,
+    req.headers['x-admin-session'] as string | undefined
+  );
 
   if (!isOwner && !isAdmin) {
     return res.status(403).json({ error: 'FORBIDDEN: You do not have permission to view this customer document.' });
   }
 
   const serveImageResponse = (base64Str: string, uploadedAt?: string) => {
+    if (typeof base64Str !== 'string' || !base64Str.trim()) {
+      return res.status(404).json({ error: 'Document content unavailable.' });
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+
     const wantsRaw = req.query.raw === 'true' || req.headers.accept?.startsWith('image/');
     if (wantsRaw) {
+      const matches = base64Str.match(/^data:([^;,]+);base64,(.+)$/i);
+      const declaredMime = matches ? matches[1] : 'image/jpeg';
+      const safeMime = sanitizeKycImageMimeType(declaredMime);
+      if (!safeMime) {
+        return res.status(415).json({
+          error: 'UNSUPPORTED_MEDIA_TYPE: Only safe raster image formats (JPEG, PNG, WebP, GIF) are allowed.',
+        });
+      }
       try {
-        const matches = base64Str.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-        const contentType = matches ? matches[1] : 'image/jpeg';
         const rawData = matches ? matches[2] : base64Str;
         const buffer = Buffer.from(rawData, 'base64');
-        res.setHeader('Content-Type', contentType);
-        res.setHeader('Cache-Control', 'private, max-age=3600');
+        res.setHeader('Content-Type', safeMime);
+        res.setHeader('Content-Disposition', 'inline');
         return res.send(buffer);
       } catch (e) {
         console.warn('[serveImageResponse] Buffer conversion failed:', e);
+        return res.status(500).json({ error: 'Failed to decode document image.' });
       }
+    }
+
+    // For JSON mode, still block non-raster data URLs (e.g. SVG/HTML)
+    const jsonMimeMatch = base64Str.match(/^data:([^;,]+);/i);
+    if (jsonMimeMatch && !sanitizeKycImageMimeType(jsonMimeMatch[1])) {
+      return res.status(415).json({
+        error: 'UNSUPPORTED_MEDIA_TYPE: Only safe raster image formats (JPEG, PNG, WebP, GIF) are allowed.',
+      });
     }
     return res.json({ success: true, docType, imageBase64: base64Str, uploadedAt });
   };
 
   try {
-    const docSnap = await adminFirestore
+    const fs = deps?.firestore || adminFirestore;
+    const docSnap = await fs
       .collection('users')
       .doc(userId)
       .collection('kyc_documents')
@@ -1021,7 +1060,7 @@ app.get('/api/kyc/documents/:userId/:docType', optionalFirebaseAuth, async (req:
     }
 
     // Fallback: check top-level profile document for legacy submissions
-    const userDocSnap = await adminFirestore.collection('users').doc(userId).get();
+    const userDocSnap = await fs.collection('users').doc(userId).get();
     if (userDocSnap.exists) {
       const ud = userDocSnap.data()!;
       let legacyImg: string | undefined;
@@ -1036,12 +1075,16 @@ app.get('/api/kyc/documents/:userId/:docType', optionalFirebaseAuth, async (req:
       }
     }
 
-    res.status(404).json({ error: `Document "${docType}" not found for user ${userId}.` });
+    return res.status(404).json({ error: `Document "${docType}" not found for user ${userId}.` });
   } catch (err: any) {
     console.error('[GET /api/kyc/documents] Error:', err);
-    res.status(500).json({ error: 'Failed to retrieve document' });
+    return res.status(500).json({ error: 'Failed to retrieve document' });
   }
-});
+}
+
+app.get('/api/kyc/documents/:userId/:docType', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleGetKycDocument(req, res)
+);
 
 // --- AUTHORITATIVE KYC SUBMIT ENDPOINT ---
 // Authenticated submission persisted durably to Firestore via Admin SDK
@@ -4829,7 +4872,22 @@ app.get('/api/admin/verify-session', requireAdminAuth, (req: AuthenticatedReques
   });
 });
 
-app.post('/api/admin/login', async (req: Request, res: Response) => {
+export interface AdminLoginHandlerDeps {
+  rateLimiter?: AdminLoginRateLimiter;
+  configuredEmails?: () => string[];
+  configuredPassword?: () => string;
+  isFirebaseConfiguredFn?: () => boolean;
+  adminAuthClient?: Pick<
+    typeof adminAuth,
+    'getUserByEmail' | 'createUser' | 'updateUser' | 'setCustomUserClaims' | 'createCustomToken'
+  >;
+}
+
+export async function handleAdminLogin(
+  req: Request,
+  res: Response,
+  deps?: AdminLoginHandlerDeps
+) {
   try {
     const { email, password } = req.body || {};
     if (!email || typeof email !== 'string' || !password || typeof password !== 'string') {
@@ -4837,24 +4895,28 @@ app.post('/api/admin/login', async (req: Request, res: Response) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const configuredEmails = getConfiguredAdminEmails();
-    const configuredPassword = (process.env.ADMIN_PASSWORD || '').replace(/^["']|["']$/g, '').trim();
+    const clientIp = getClientIpAddress(req);
+    const rateLimiter = deps?.rateLimiter || defaultAdminLoginRateLimiter;
 
-    // Check if this email matches the configured administrator email list
-    const isAdminEmail = configuredEmails.length > 0 && configuredEmails.includes(cleanEmail);
-
-    if (!isAdminEmail) {
-      // Not an administrator email - notify client with distinct error code
-      console.warn(`[POST /api/admin/login] Authentication attempt with unconfigured email: ${cleanEmail}`);
-      return res.status(403).json({
+    const rateCheck = rateLimiter.check(clientIp, cleanEmail);
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+      console.warn(`[POST /api/admin/login] Rate limited (${rateCheck.reason}) for IP=${clientIp}`);
+      return res.status(429).json({
         success: false,
-        isAdminAttempt: false,
-        errorCode: 'EMAIL_NOT_ADMIN',
-        error: 'Email address is not recognized as an authorized administrator in server configuration.',
+        isAdminAttempt: true,
+        errorCode: 'RATE_LIMITED',
+        error: `Too many sign-in attempts. Please wait ${rateCheck.retryAfterSeconds} seconds before trying again.`,
       });
     }
 
-    // It IS an administrator email. Verify password against ADMIN_PASSWORD from Railway environment variables.
+    rateLimiter.recordAttempt(clientIp);
+
+    const configuredEmails = deps?.configuredEmails ? deps.configuredEmails() : getConfiguredAdminEmails();
+    const configuredPassword = deps?.configuredPassword
+      ? deps.configuredPassword()
+      : (process.env.ADMIN_PASSWORD || '').replace(/^["']|["']$/g, '').trim();
+
     if (!configuredPassword) {
       console.warn('[POST /api/admin/login] ADMIN_PASSWORD is not configured in server environment variables.');
       return res.status(503).json({
@@ -4865,15 +4927,23 @@ app.post('/api/admin/login', async (req: Request, res: Response) => {
       });
     }
 
-    // Secure timing-safe password comparison
-    const incomingBuffer = Buffer.from(password);
-    const configuredBuffer = Buffer.from(configuredPassword);
-    const passwordMatches =
-      incomingBuffer.length === configuredBuffer.length &&
-      crypto.timingSafeEqual(incomingBuffer, configuredBuffer);
+    if (isAdminSessionSaltMissingInProduction()) {
+      console.warn('[POST /api/admin/login] ADMIN_SESSION_SALT is not configured for production environment.');
+      return res.status(503).json({
+        success: false,
+        isAdminAttempt: true,
+        errorCode: 'CONFIG_UNAVAILABLE',
+        error: 'SERVICE_UNAVAILABLE: Server administrator configuration (ADMIN_SESSION_SALT) is not configured for production.',
+      });
+    }
 
-    if (!passwordMatches) {
-      console.warn(`[POST /api/admin/login] Failed login attempt for administrator email: ${cleanEmail}`);
+    // Always run constant-time digest comparison to prevent admin email & password-length enumeration
+    const isAdminEmail = configuredEmails.length > 0 && configuredEmails.includes(cleanEmail);
+    const passwordMatches = timingSafeSecretCompare(password, configuredPassword);
+
+    if (!isAdminEmail || !passwordMatches) {
+      rateLimiter.recordFailure(cleanEmail);
+      console.warn(`[POST /api/admin/login] Failed administrator sign-in attempt from IP=${clientIp}`);
       return res.status(401).json({
         success: false,
         isAdminAttempt: true,
@@ -4882,8 +4952,13 @@ app.post('/api/admin/login', async (req: Request, res: Response) => {
       });
     }
 
+    rateLimiter.recordSuccess(cleanEmail);
+
     // Administrator credentials verified successfully!
-    if (!isFirebaseAdminConfigured()) {
+    const fbConfigured = deps?.isFirebaseConfiguredFn
+      ? deps.isFirebaseConfiguredFn()
+      : isFirebaseAdminConfigured();
+    if (!fbConfigured) {
       const fbDiag = getFirebaseAdminDiagnostics();
       console.warn('[POST /api/admin/login] Firebase Admin SDK unavailable:', fbDiag.error || 'not configured');
       return res.status(503).json({
@@ -4896,13 +4971,14 @@ app.post('/api/admin/login', async (req: Request, res: Response) => {
       });
     }
 
+    const authClient = deps?.adminAuthClient || adminAuth;
     let userRecord;
     try {
-      userRecord = await adminAuth.getUserByEmail(cleanEmail);
+      userRecord = await authClient.getUserByEmail(cleanEmail);
     } catch (userErr: any) {
       if (userErr?.code === 'auth/user-not-found') {
         console.log(`[Admin Login] Creating Firebase Auth record for administrator: ${cleanEmail}`);
-        userRecord = await adminAuth.createUser({
+        userRecord = await authClient.createUser({
           email: cleanEmail,
           emailVerified: true,
           displayName: 'Monvera Administrator',
@@ -4926,7 +5002,7 @@ app.post('/api/admin/login', async (req: Request, res: Response) => {
     // Ensure emailVerified is true without overwriting password (updating password bumps tokensValidAfterTime before createCustomToken)
     if (!userRecord.emailVerified) {
       try {
-        await adminAuth.updateUser(userRecord.uid, {
+        await authClient.updateUser(userRecord.uid, {
           emailVerified: true,
         });
       } catch (syncErr) {
@@ -4954,13 +5030,13 @@ app.post('/api/admin/login', async (req: Request, res: Response) => {
     };
 
     try {
-      await adminAuth.setCustomUserClaims(userRecord.uid, adminClaims);
+      await authClient.setCustomUserClaims(userRecord.uid, adminClaims);
     } catch (claimsErr) {
       console.warn('[Admin Login] Notice: Could not set custom claims:', claimsErr);
     }
 
     // Mint Firebase Custom Token with admin claims and verified session token
-    const customToken = await adminAuth.createCustomToken(userRecord.uid, adminClaims);
+    const customToken = await authClient.createCustomToken(userRecord.uid, adminClaims);
 
     console.log(`[Admin Login] Successfully authenticated administrator: ${cleanEmail}`);
     return res.json({
@@ -4983,7 +5059,9 @@ app.post('/api/admin/login', async (req: Request, res: Response) => {
       error: 'SERVER_ERROR: An unexpected error occurred during administrator authentication.',
     });
   }
-});
+}
+
+app.post('/api/admin/login', (req: Request, res: Response) => handleAdminLogin(req, res));
 
 const FAKE_ACCOUNT_IDS = new Set([
   'usr_eleanor',
@@ -5394,6 +5472,7 @@ export async function handleGetAdminCustomers(
         id: uid,
         email: d.email || authRecord?.email || '',
         authVerified: authCrossCheckAvailable ? true : undefined,
+        profileExists: true,
         hasAccountLedger,
         accountClassification,
         authCreatedAt,
@@ -5401,6 +5480,66 @@ export async function handleGetAdminCustomers(
         balanceMetrics,
       });
     });
+
+    // Include genuine Firebase Auth-only users who do not yet have a Firestore users/{uid} profile (read-only)
+    const orphanedIds = new Set(orphanedProfiles.map((p) => p.id));
+    for (const [uid, authRecord] of authUsersByUid.entries()) {
+      if (!uid || userMap.has(uid) || orphanedIds.has(uid)) continue;
+      const authEmail = authRecord?.email || '';
+      const claims = authRecord?.customClaims || undefined;
+      if (isExcludedAdminRecord(uid, authEmail, undefined, claims)) continue;
+      if (
+        isFakeAccount({
+          id: uid,
+          email: authEmail,
+        })
+      ) {
+        continue;
+      }
+
+      const uidAccData = accountsMap.get(uid) || null;
+      const hasAccountLedger = Boolean(uidAccData);
+      const balanceMetrics = uidAccData
+        ? resolveCustomerPreviewBalanceMetrics(uidAccData, {
+            userId: uid,
+            accountNumber: '',
+          })
+        : {
+            checkingBalance: 0,
+            savingsBalance: 0,
+            investedBalance: 0,
+            accruedEarnings: 0,
+            totalBalance: 0,
+            availableBalance: 0,
+            pendingBalance: 0,
+            loanBalance: 0,
+            accounts: [],
+          };
+
+      const authCreationRaw = authRecord?.metadata?.creationTime;
+      const authTsMs = parseRegistrationTimestampMs(authCreationRaw);
+      const authCreatedAt = authTsMs > 0 ? new Date(authTsMs).toISOString() : null;
+      const displayName = typeof authRecord?.displayName === 'string' ? authRecord.displayName.trim() : '';
+
+      userMap.set(uid, {
+        id: uid,
+        uid,
+        email: authEmail,
+        fullName: displayName || undefined,
+        displayName: displayName || undefined,
+        emailVerified: authRecord?.emailVerified === true,
+        disabled: authRecord?.disabled === true,
+        status: authRecord?.disabled === true ? 'suspended' : 'active',
+        authVerified: authCrossCheckAvailable ? true : undefined,
+        profileExists: false,
+        hasAccountLedger,
+        accountClassification: 'PENDING_PROVISIONING',
+        authCreatedAt,
+        createdAt: authCreatedAt || undefined,
+        registrationTimestampMs: authTsMs,
+        balanceMetrics,
+      });
+    }
 
     const customers = Array.from(userMap.values()).sort(sortNewestFirst);
     orphanedProfiles.sort(sortNewestFirst);
@@ -6149,8 +6288,16 @@ app.post('/api/admin/transfer', requireAdminAuth, async (req: AuthenticatedReque
   }
 });
 
-// Admin Development Funding System (Isolated for testing/staging)
-app.post('/api/admin/dev-fund', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+// Admin Development Funding System (Isolated strictly to non-production staging/dev)
+export async function handleAdminDevFund(req: AuthenticatedRequest, res: Response) {
+  if (isProductionRuntime()) {
+    return res.status(403).json({
+      success: false,
+      errorCode: 'DEV_ENDPOINT_DISABLED_IN_PRODUCTION',
+      error: 'Development funding endpoint is permanently disabled in production environments.',
+    });
+  }
+
   const { targetUserId, amount, reason, targetAccountType, referenceId } = req.body;
   const adminId = req.auth!.uid;
 
@@ -6206,16 +6353,32 @@ app.post('/api/admin/dev-fund', requireAdminAuth, async (req: AuthenticatedReque
     console.error('[POST /api/admin/dev-fund] Error:', err);
     return res.status(500).json({ error: err?.message || 'Server error issuing development funding.' });
   }
-});
+}
 
-app.post('/api/admin/dev-topup', requireAdminAuth, (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/admin/dev-fund', requireAdminAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleAdminDevFund(req, res)
+);
+
+export function handleAdminDevTopup(req: AuthenticatedRequest, res: Response) {
+  if (isProductionRuntime()) {
+    return res.status(403).json({
+      success: false,
+      errorCode: 'DEV_ENDPOINT_DISABLED_IN_PRODUCTION',
+      error: 'Development top-up endpoint is permanently disabled in production environments.',
+    });
+  }
+
   const { amount, reason } = req.body;
   const adminId = req.auth!.uid;
   const topupAmount = Number(amount) || 100000000;
 
   const result = db.topUpDevFundingPool(adminId, topupAmount, reason || 'Replenish development testing pool');
-  res.json(result);
-});
+  return res.json(result);
+}
+
+app.post('/api/admin/dev-topup', requireAdminAuth, (req: AuthenticatedRequest, res: Response) =>
+  handleAdminDevTopup(req, res)
+);
 
 export interface AdminAuditLogsHandlerDeps {
   firestore?: typeof adminFirestore;
@@ -7173,6 +7336,33 @@ app.post('/api/loans/repay', requireFirebaseAuth, (req: AuthenticatedRequest, re
 );
 
 // --- SUPPORT CHAT LIVE PERSISTENCE ---
+const SUPPORT_STATUS_RANK: Record<string, number> = {
+  sent: 1,
+  delivered: 2,
+  read: 3,
+};
+
+export function reconcileSupportMessageRecord(existing: any, incoming: any): any {
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+
+  const existingRank = SUPPORT_STATUS_RANK[existing.status] || 0;
+  const incomingRank = SUPPORT_STATUS_RANK[incoming.status] || 0;
+  const resolvedStatus =
+    incomingRank > existingRank
+      ? incoming.status
+      : existingRank > incomingRank
+        ? existing.status
+        : existing.status || incoming.status;
+
+  const resolvedReadAt = existing.readAt || incoming.readAt;
+  const resolvedDeliveredAt = existing.deliveredAt || incoming.deliveredAt;
+  const merged: any = { ...existing, ...incoming, status: resolvedStatus };
+  if (resolvedReadAt) merged.readAt = resolvedReadAt;
+  if (resolvedDeliveredAt) merged.deliveredAt = resolvedDeliveredAt;
+  return merged;
+}
+
 app.get('/api/support/messages', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
   const callerUid = req.auth?.uid;
   if (!callerUid) {
@@ -7213,15 +7403,15 @@ app.get('/api/support/messages', requireFirebaseAuth, async (req: AuthenticatedR
     }
   }
 
-  // 2. Merge in-memory messages (strictly filtered by exact userId ownership)
+  // 2. Merge in-memory messages (strictly filtered by exact userId ownership, monotonic status + readAt preservation)
   for (const m of db.supportMessages.values()) {
     if (!m || !m.id) continue;
     if (targetUserId && m.userId !== targetUserId) continue;
     const existing = msgMap.get(m.id);
     if (!existing) {
       msgMap.set(m.id, m);
-    } else if (m.status === 'read' && existing.status !== 'read') {
-      msgMap.set(m.id, { ...existing, status: 'read' });
+    } else {
+      msgMap.set(m.id, reconcileSupportMessageRecord(existing, m));
     }
   }
 

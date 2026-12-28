@@ -1496,14 +1496,28 @@ export class ServerNotificationDispatcher {
       };
     }
 
+    const isPushOnlyTestEvent =
+      event.type === 'SYSTEM' && String(event.eventKey || '').startsWith('admin_test_outbox:');
+    const isGrantLifecycleSystemEvent =
+      event.type === 'SYSTEM' &&
+      !isPushOnlyTestEvent &&
+      (
+        /^(grnt_|grant_)[^:]+:(SUBMITTED|UNDER_REVIEW|APPROVED|REJECTED)$/i.test(String(event.eventKey || '')) ||
+        (
+          String(event.actionUrl || '').includes('view=grants') &&
+          String(event.referenceNumber || '').toUpperCase().startsWith('MVG-')
+        )
+      );
     const supportsSmsTemplate =
       event.type === 'MONEY_RECEIVED' ||
       event.type === 'MONEY_SENT' ||
-      event.type === 'SECURITY';
+      event.type === 'SECURITY' ||
+      isGrantLifecycleSystemEvent;
     const supportsEmailTemplate =
       event.type === 'MONEY_RECEIVED' ||
       event.type === 'MONEY_SENT' ||
-      event.type === 'SECURITY';
+      event.type === 'SECURITY' ||
+      isGrantLifecycleSystemEvent;
 
     const knownOrLiveSmsStatus = String(liveOutboxData?.smsStatus || callerKnownStatuses?.smsStatus || '');
     const smsKnownTerminal =
@@ -1563,25 +1577,31 @@ export class ServerNotificationDispatcher {
         } else {
           smsResult = await smsService.sendTransactionSms({
             to: event.recipientPhone,
-            type: event.type as 'MONEY_RECEIVED' | 'MONEY_SENT' | 'SECURITY',
+            type: event.type as 'MONEY_RECEIVED' | 'MONEY_SENT' | 'SECURITY' | 'SYSTEM',
             amount: event.amount,
             currency: event.currency || 'USD',
             senderName: event.senderName,
             recipientName: event.recipientName,
             referenceNumber: event.referenceNumber,
             eventKey: event.eventKey,
+            title: event.title,
+            body: event.body,
+            description: event.description,
           });
         }
       } else {
         smsResult = await smsService.sendTransactionSms({
           to: event.recipientPhone,
-          type: event.type as 'MONEY_RECEIVED' | 'MONEY_SENT' | 'SECURITY',
+          type: event.type as 'MONEY_RECEIVED' | 'MONEY_SENT' | 'SECURITY' | 'SYSTEM',
           amount: event.amount,
           currency: event.currency || 'USD',
           senderName: event.senderName,
           recipientName: event.recipientName,
           referenceNumber: event.referenceNumber,
           eventKey: event.eventKey,
+          title: event.title,
+          body: event.body,
+          description: event.description,
         });
       }
 
@@ -1656,26 +1676,34 @@ export class ServerNotificationDispatcher {
           emailResult = await emailService.sendTransactionalEmail({
             to: event.recipientEmail,
             recipientName: event.recipientName,
-            type: event.type as 'MONEY_RECEIVED' | 'MONEY_SENT' | 'SECURITY',
+            type: event.type as 'MONEY_RECEIVED' | 'MONEY_SENT' | 'SECURITY' | 'SYSTEM',
             amount: event.amount,
             currency: event.currency || 'USD',
             senderName: event.senderName,
             referenceNumber: event.referenceNumber,
             eventKey: event.eventKey,
             accountMasked: event.accountMasked,
+            subject: event.title,
+            title: event.title,
+            body: event.body,
+            description: event.description,
           });
         }
       } else {
         emailResult = await emailService.sendTransactionalEmail({
           to: event.recipientEmail,
           recipientName: event.recipientName,
-          type: event.type as 'MONEY_RECEIVED' | 'MONEY_SENT' | 'SECURITY',
+          type: event.type as 'MONEY_RECEIVED' | 'MONEY_SENT' | 'SECURITY' | 'SYSTEM',
           amount: event.amount,
           currency: event.currency || 'USD',
           senderName: event.senderName,
           referenceNumber: event.referenceNumber,
           eventKey: event.eventKey,
           accountMasked: event.accountMasked,
+          subject: event.title,
+          title: event.title,
+          body: event.body,
+          description: event.description,
         });
       }
 

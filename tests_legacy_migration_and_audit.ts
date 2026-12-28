@@ -38,6 +38,7 @@ import { executeServerAdminCheckWithdrawal } from './server/adminCheckService';
 import { executeServerWireCheckWithdrawal } from './server/wireCheckService';
 import {
   reviewGrantApplication,
+  updateGrantPaymentStatus,
   GRANT_COLLECTION,
   GRANT_RESERVES_COLLECTION,
   DEFAULT_GRANT_RESERVE_ID,
@@ -1054,12 +1055,24 @@ async function runTests() {
       updatedAt: '2026-01-01T00:00:00.000Z',
     });
 
-    const grRes = await reviewGrantApplication(
+    const grAppr = await reviewGrantApplication(
       {
         grantId: 'grnt_15a0',
         adminUid: 'usr_admin',
         adminEmail: 'admin@monvera.test',
         payload: { decision: 'APPROVE', approvedAmount: 2000, reviewNotes: 'Approved' },
+      },
+      { firestore: fsMem as unknown as Firestore, persistNotification: noopNotify as any }
+    );
+    assert.strictEqual(grAppr.creditedNow, false);
+    assert.strictEqual(grAppr.application.status, 'APPROVED');
+
+    const grRes = await updateGrantPaymentStatus(
+      {
+        grantId: 'grnt_15a0',
+        adminUid: 'usr_admin',
+        adminEmail: 'admin@monvera.test',
+        payload: { paymentStatus: 'PAID', reviewNotes: 'Disbursed' },
       },
       { firestore: fsMem as unknown as Firestore, persistNotification: noopNotify as any }
     );
@@ -1084,14 +1097,23 @@ async function runTests() {
       creditedTransactionId: null,
       paidAt: null,
     });
+    await reviewGrantApplication(
+      {
+        grantId: 'grnt_15b0',
+        adminUid: 'usr_admin',
+        adminEmail: 'admin@monvera.test',
+        payload: { decision: 'APPROVE', approvedAmount: 2000 },
+      },
+      { firestore: fsMem as unknown as Firestore, persistNotification: noopNotify as any }
+    );
     let grantConflictErr: any = null;
     try {
-      await reviewGrantApplication(
+      await updateGrantPaymentStatus(
         {
           grantId: 'grnt_15b0',
           adminUid: 'usr_admin',
           adminEmail: 'admin@monvera.test',
-          payload: { decision: 'APPROVE', approvedAmount: 2000 },
+          payload: { paymentStatus: 'PAID' },
         },
         { firestore: fsMem as unknown as Firestore, persistNotification: noopNotify as any }
       );

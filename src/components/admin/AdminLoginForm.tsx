@@ -80,18 +80,19 @@ export const AdminLoginForm: React.FC<AdminLoginFormProps> = ({ onCancel, onSucc
     if (!errorMessage) return null;
 
     switch (errorCode) {
-      case 'EMAIL_NOT_ADMIN':
+      case 'RATE_LIMITED':
         return {
-          title: 'Administrator Identity Not Recognized',
+          title: 'Too Many Sign-In Attempts',
           description: errorMessage,
-          hint: 'Please ensure you are signing in with an authorized Monvera executive account.',
-          badge: 'Identity Mismatch',
+          hint: 'Please wait before trying to sign in again.',
+          badge: 'Rate Limited',
         };
+      case 'EMAIL_NOT_ADMIN':
       case 'INVALID_CREDENTIALS':
         return {
           title: 'Invalid Administrator Credentials',
-          description: errorMessage,
-          hint: 'The password entered could not be verified. Please check your credentials and try again.',
+          description: 'Invalid administrator email or password.',
+          hint: 'Please verify your administrator credentials and try again.',
           badge: 'Authentication Failed',
         };
       case 'CONFIG_UNAVAILABLE':

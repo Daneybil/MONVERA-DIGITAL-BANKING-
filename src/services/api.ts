@@ -2670,7 +2670,7 @@ export const api = {
         isAdminAttempt: data.isAdminAttempt !== undefined ? !!data.isAdminAttempt : (res.status === 401 || !!data.success),
         customToken: data.customToken,
         adminSessionToken: data.adminSessionToken,
-        errorCode: data.errorCode || (res.status === 401 ? 'INVALID_CREDENTIALS' : res.status === 403 ? 'EMAIL_NOT_ADMIN' : res.status === 503 ? 'CONFIG_UNAVAILABLE' : res.status >= 500 ? 'SERVER_ERROR' : undefined),
+        errorCode: data.errorCode || (res.status === 429 ? 'RATE_LIMITED' : res.status === 401 ? 'INVALID_CREDENTIALS' : res.status === 503 ? 'CONFIG_UNAVAILABLE' : res.status >= 500 ? 'SERVER_ERROR' : undefined),
         error: data.error,
       };
     } catch (err: any) {

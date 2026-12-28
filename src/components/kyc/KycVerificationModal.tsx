@@ -4,6 +4,7 @@ import { api } from '../../services/api';
 import { firestoreSync } from '../../services/firestoreSync';
 import { CountrySelector } from '../common/CountrySelector';
 import { BlueVerifiedBadge } from '../dashboard/ProfileView';
+import { AuthenticatedKycImage } from '../admin/AuthenticatedKycImage';
 import { UserProfile } from '../../types';
 import {
   ShieldCheck,
@@ -859,7 +860,7 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({ isOp
 
                         {documentImage ? (
                           <div className="relative rounded-2xl border-2 border-slate-300 overflow-hidden bg-white p-2 group shadow-xs">
-                            <img
+                            <AuthenticatedKycImage
                               src={documentImage}
                               alt="Front ID"
                               className="w-full h-32 object-cover rounded-xl"
@@ -904,7 +905,7 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({ isOp
 
                           {documentBackImage ? (
                             <div className="relative rounded-2xl border-2 border-slate-300 overflow-hidden bg-white p-2 group shadow-xs">
-                              <img
+                              <AuthenticatedKycImage
                                 src={documentBackImage}
                                 alt="Back ID"
                                 className="w-full h-32 object-cover rounded-xl"
@@ -1042,7 +1043,7 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({ isOp
 
                       {proofOfAddressImage ? (
                         <div className="relative rounded-2xl border-2 border-slate-300 overflow-hidden bg-white p-2 group shadow-xs">
-                          <img
+                          <AuthenticatedKycImage
                             src={proofOfAddressImage}
                             alt="Proof of Address"
                             className="w-full h-36 object-cover rounded-xl"
@@ -1164,7 +1165,7 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({ isOp
 
                         {ssnImage ? (
                           <div className="relative rounded-2xl border-2 border-slate-300 overflow-hidden bg-white p-2 group shadow-xs">
-                            <img
+                            <AuthenticatedKycImage
                               src={ssnImage}
                               alt="SSN Card"
                               className="w-full h-28 object-cover rounded-xl"
@@ -1252,7 +1253,7 @@ export const KycVerificationModal: React.FC<KycVerificationModalProps> = ({ isOp
 
                     {liveSelfieImage ? (
                       <div className="relative rounded-2xl border-2 border-slate-300 overflow-hidden bg-white p-4 group flex flex-col items-center shadow-xs">
-                        <img
+                        <AuthenticatedKycImage
                           src={liveSelfieImage}
                           alt="Biometric Selfie"
                           className="w-36 h-36 object-cover rounded-full border-4 border-amber-400 shadow-md"

@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import type { Firestore } from 'firebase-admin/firestore';
 import { adminFirestore, isFirebaseAdminConfigured } from './firebaseAdmin';
+import { db } from './db';
 import { matchCountryNameOrCode } from '../src/data/countries';
 import {
   normalizeBalanceMetricsFromDoc,
@@ -31,9 +32,11 @@ import {
   type GrantReserveLedgerAction,
   type AdminGrantReserveProvisionPayload,
   type GrantAdminSummaryCounts,
+  type GrantAdminSummaryScope,
   type CreateGrantApplicationPayload,
   type AdminGrantReviewPayload,
   type AdminGrantPaymentStatusPayload,
+  type GrantEligibilityStatus,
 } from '../src/types/grant';
 import type { BankAccount, BalanceMetrics, Transaction } from '../src/types';
 
@@ -43,6 +46,7 @@ export const GRANT_RESERVES_COLLECTION = 'grant_funding_reserves';
 export const GRANT_RESERVE_LEDGER_COLLECTION = 'grant_reserve_ledger';
 export const GRANT_LEDGER_COLLECTION = 'grant_ledger_entries';
 export const ADMIN_AUDIT_LOGS_COLLECTION = 'admin_audit_logs';
+export const SUPPORT_MESSAGES_COLLECTION = 'support_messages';
 export const DEFAULT_GRANT_RESERVE_ID = 'christmas_new_year_2026';
 
 export interface GrantServiceError extends Error {
@@ -54,12 +58,26 @@ function makeGrantError(message: string, statusCode: number, errorCode: string):
   return Object.assign(new Error(message), { statusCode, errorCode });
 }
 
+export interface GrantSupportMessageInput {
+  id: string;
+  userId: string;
+  message: string;
+  timestamp: string;
+  eventType: 'GRANT_APPLICATION_SUBMITTED' | 'GRANT_APPROVED' | 'GRANT_DISBURSEMENT';
+  referenceId: string;
+  grantId: string;
+  userAccountNumber?: string;
+}
+
 export interface GrantServiceDeps {
   firestore?: Firestore;
   isAdminConfigured?: () => boolean;
   now?: () => Date;
   persistNotification?: typeof persistCustomerNotification;
   persistNotificationDetailed?: typeof persistCustomerNotificationDetailed;
+  persistSupportMessage?: (
+    input: GrantSupportMessageInput
+  ) => Promise<{ persistedToFirestore: boolean; deduplicated?: boolean; error?: string }>;
   prepareOutboxBatch?: typeof prepareNotificationOutboxBatch;
   writeOutboxBatch?: typeof writePreparedNotificationOutboxBatchInTransaction;
 }
@@ -348,6 +366,229 @@ export function buildGrantDisbursedMessage(params: {
   return `${greeting} your MONVERA grant disbursement (${params.referenceNumber}) of ${amountText} has been successfully completed and credited to ${destination}.${reducedNotice}${refSuffix} Thank you for choosing MONVERA.`;
 }
 
+export function buildGrantSubmittedSupportMessage(params: {
+  recipientName?: string | null;
+  referenceNumber: string;
+  requestedAmount: number;
+  currency?: string;
+}): string {
+  const name = resolveGrantNotificationRecipientName(params.recipientName);
+  const greeting = name ? `Hello ${name},` : 'Hello,';
+  const amountText = formatGrantNotificationAmount(params.requestedAmount, params.currency || 'USD');
+  return [
+    greeting,
+    '',
+    'Welcome — thank you for submitting your grant application with MONVERA Digital Banking.',
+    '',
+    `Application Reference: ${params.referenceNumber}`,
+    `Requested Amount: ${amountText}`,
+    '',
+    'Your application has been successfully received and is currently pending review. Our team will notify you here once an update is available.',
+    '',
+    'Thank you for choosing MONVERA Digital Banking.',
+  ].join('\n');
+}
+
+export function buildGrantApprovedSupportMessage(params: {
+  recipientName?: string | null;
+  referenceNumber: string;
+  approvedAmount: number;
+  requestedAmount?: number | null;
+  currency?: string;
+}): string {
+  const name = resolveGrantNotificationRecipientName(params.recipientName);
+  const greeting = name ? `Hello ${name},` : 'Hello,';
+  const currency = params.currency || 'USD';
+  const approvedText = formatGrantNotificationAmount(params.approvedAmount, currency);
+  const adjustedSuffix =
+    typeof params.requestedAmount === 'number' &&
+    Number.isFinite(params.requestedAmount) &&
+    params.approvedAmount < params.requestedAmount
+      ? ` (adjusted from your requested ${formatGrantNotificationAmount(params.requestedAmount, currency)})`
+      : '';
+  return [
+    greeting,
+    '',
+    'Congratulations! Your MONVERA grant application has been approved.',
+    '',
+    `Application Reference: ${params.referenceNumber}`,
+    `Approved Amount: ${approvedText}${adjustedSuffix}`,
+    '',
+    'Your grant has not yet been credited to your account balance. It is awaiting final disbursement, and you will receive another message here once disbursement is completed.',
+    '',
+    'Thank you for choosing MONVERA Digital Banking.',
+  ].join('\n');
+}
+
+export function buildGrantDisbursedSupportMessage(params: {
+  recipientName?: string | null;
+  referenceNumber: string;
+  amount: number;
+  requestedAmount?: number | null;
+  paymentReference?: string | null;
+  destinationLabel?: string | null;
+  currency?: string;
+}): string {
+  const name = resolveGrantNotificationRecipientName(params.recipientName);
+  const greeting = name ? `Hello ${name},` : 'Hello,';
+  const currency = params.currency || 'USD';
+  const amountText = formatGrantNotificationAmount(params.amount, currency);
+  const destination =
+    typeof params.destinationLabel === 'string' && params.destinationLabel.trim()
+      ? params.destinationLabel.trim()
+      : 'your MONVERA Checking Account';
+  const adjustedSuffix =
+    typeof params.requestedAmount === 'number' &&
+    Number.isFinite(params.requestedAmount) &&
+    params.amount < params.requestedAmount
+      ? ` (adjusted from your requested ${formatGrantNotificationAmount(params.requestedAmount, currency)})`
+      : '';
+  const refLine =
+    typeof params.paymentReference === 'string' && params.paymentReference.trim()
+      ? [`Payment Reference: ${params.paymentReference.trim()}`]
+      : [];
+  return [
+    greeting,
+    '',
+    'Good news! Your MONVERA grant disbursement has been successfully completed and credited to your account.',
+    '',
+    `Application Reference: ${params.referenceNumber}`,
+    `Credited Amount: ${amountText}${adjustedSuffix}`,
+    ...refLine,
+    `Destination: ${destination}`,
+    '',
+    'The funds are now reflected in your MONVERA account balance.',
+    '',
+    'Thank you for choosing MONVERA Digital Banking.',
+  ].join('\n');
+}
+
+function getSupportStatusRank(status: unknown): number {
+  if (status === 'read') return 3;
+  if (status === 'delivered') return 2;
+  return 1;
+}
+
+function reconcileGrantSupportCache(doc: Record<string, any>): Record<string, any> {
+  const existing = db.supportMessages.get(doc.id);
+  if (existing && existing.userId === doc.userId && existing.sender === doc.sender) {
+    if (getSupportStatusRank(existing.status) >= getSupportStatusRank(doc.status)) {
+      const merged = {
+        ...existing,
+        ...(existing.readAt !== undefined ? { readAt: existing.readAt } : {}),
+      };
+      db.supportMessages.set(doc.id, merged);
+      return merged;
+    }
+  }
+  db.supportMessages.set(doc.id, doc);
+  return doc;
+}
+
+/**
+ * Persists a deterministic, idempotent grant lifecycle system message inside the
+ * existing `support_messages` collection so customers receive updates inside their
+ * existing support messaging section without duplicating messages or rolling back
+ * committed grant operations.
+ */
+async function dispatchGrantSupportMessage(
+  input: GrantSupportMessageInput,
+  deps?: GrantServiceDeps,
+  context: string = 'GrantSupport'
+): Promise<{ persistedToFirestore: boolean; deduplicated?: boolean; error?: string }> {
+  if (
+    !input.id?.trim() ||
+    !input.userId?.trim() ||
+    !input.message?.trim() ||
+    !input.referenceId?.trim() ||
+    !input.grantId?.trim()
+  ) {
+    console.warn(`[grantService][${context}] Skipped support message due to missing required fields.`);
+    return { persistedToFirestore: false, error: 'MISSING_REQUIRED_SUPPORT_MESSAGE_FIELDS' };
+  }
+
+  if (deps?.persistSupportMessage) {
+    try {
+      return await deps.persistSupportMessage(input);
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      console.error(`[grantService][${context}] Injected support message failed for ${input.id}:`, msg);
+      return { persistedToFirestore: false, error: msg };
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const baseDoc: Record<string, any> = {
+    id: input.id.trim(),
+    userId: input.userId.trim(),
+    // Uses sender: 'support' so the existing customer chat renders it on the incoming side,
+    // increments unread badges, and allows customer read receipts under existing rules.
+    sender: 'support',
+    senderId: 'system_monvera_grants',
+    senderName: 'MONVERA Digital Banking',
+    senderRole: 'SYSTEM',
+    ...(input.userAccountNumber?.trim() ? { userAccountNumber: input.userAccountNumber.trim() } : {}),
+    message: input.message,
+    timestamp: input.timestamp || nowIso,
+    status: 'sent',
+    syncedAt: nowIso,
+    eventType: input.eventType,
+    referenceId: input.referenceId.trim(),
+    grantId: input.grantId.trim(),
+  };
+
+  const isAdminConfigured = deps?.isAdminConfigured || isFirebaseAdminConfigured;
+  const fs = deps?.firestore || adminFirestore;
+
+  if (!isAdminConfigured()) {
+    const existingMem = db.supportMessages.get(baseDoc.id);
+    if (existingMem) {
+      reconcileGrantSupportCache(existingMem);
+      return { persistedToFirestore: false, deduplicated: true, error: 'FIREBASE_ADMIN_UNCONFIGURED' };
+    }
+    reconcileGrantSupportCache(baseDoc);
+    return { persistedToFirestore: false, error: 'FIREBASE_ADMIN_UNCONFIGURED' };
+  }
+
+  if (!fs) {
+    return { persistedToFirestore: false, error: 'FIRESTORE_INSTANCE_UNAVAILABLE' };
+  }
+
+  try {
+    const msgRef = fs.collection(SUPPORT_MESSAGES_COLLECTION).doc(baseDoc.id);
+    let storedDoc = baseDoc;
+    let deduplicated = false;
+
+    if (typeof fs.runTransaction === 'function') {
+      const txResult = await fs.runTransaction(async (tx: any) => {
+        const snap = await tx.get(msgRef);
+        if (snap.exists) {
+          return { existing: snap.data() as Record<string, any>, dedup: true };
+        }
+        tx.set(msgRef, baseDoc);
+        return { existing: baseDoc, dedup: false };
+      });
+      storedDoc = txResult.existing;
+      deduplicated = txResult.dedup;
+    } else {
+      const snap = await msgRef.get();
+      if (snap.exists) {
+        storedDoc = snap.data() as Record<string, any>;
+        deduplicated = true;
+      } else {
+        await msgRef.set(baseDoc);
+      }
+    }
+
+    reconcileGrantSupportCache(storedDoc);
+    return { persistedToFirestore: true, deduplicated };
+  } catch (err: any) {
+    const errMsg = err?.message || String(err);
+    console.error(`[grantService][${context}] Failed persisting support message ${baseDoc.id}:`, errMsg);
+    return { persistedToFirestore: false, error: errMsg };
+  }
+}
+
 function hasValidRequiredGrantNotificationFields(input: PersistNotificationInput): { ok: boolean; reason?: string } {
   if (typeof input.id !== 'string' || !input.id.trim()) {
     return { ok: false, reason: 'missing notification id' };
@@ -511,6 +752,161 @@ function normalizeStatus(raw: unknown): GrantApplicationStatus {
     default:
       return 'PENDING_REVIEW';
   }
+}
+
+export type GrantEligibilityClassification =
+  | 'ACTIVE_PENDING'
+  | 'REJECTED'
+  | 'APPROVED_UNPAID'
+  | 'DISBURSED'
+  | 'UNCLASSIFIED';
+
+export function classifyRawGrantStatus(
+  rawStatus: unknown,
+  record?: { credited?: unknown }
+): GrantEligibilityClassification {
+  if (record?.credited === true) {
+    return 'DISBURSED';
+  }
+  const value = typeof rawStatus === 'string' ? rawStatus.trim().toUpperCase() : '';
+  switch (value) {
+    case 'PAID':
+    case 'DISBURSED':
+      return 'DISBURSED';
+    case 'APPROVED':
+    case 'PAYMENT_PROCESSING':
+      return 'APPROVED_UNPAID';
+    case 'PENDING_REVIEW':
+    case 'UNDER_REVIEW':
+      return 'ACTIVE_PENDING';
+    case 'REJECTED':
+      return 'REJECTED';
+    default:
+      return 'UNCLASSIFIED';
+  }
+}
+
+export function evaluateCustomerGrantEligibility(
+  records: Array<Partial<StoredGrantApplicationRecord> & { id?: string }>,
+  lockData?: Record<string, unknown> | null
+): GrantEligibilityStatus {
+  let disbursedMatch: (Partial<StoredGrantApplicationRecord> & { id?: string }) | null = null;
+  let approvedMatch: (Partial<StoredGrantApplicationRecord> & { id?: string }) | null = null;
+  let activeMatch: (Partial<StoredGrantApplicationRecord> & { id?: string }) | null = null;
+  let rejectedCount = 0;
+  const unclassifiedRecordIds: string[] = [];
+
+  for (const record of records) {
+    const classification = classifyRawGrantStatus(record?.status, record);
+    if (classification === 'DISBURSED') {
+      if (!disbursedMatch) disbursedMatch = record;
+    } else if (classification === 'APPROVED_UNPAID') {
+      if (!approvedMatch) approvedMatch = record;
+    } else if (classification === 'ACTIVE_PENDING') {
+      if (!activeMatch) activeMatch = record;
+    } else if (classification === 'REJECTED') {
+      rejectedCount += 1;
+    } else {
+      unclassifiedRecordIds.push(
+        typeof record?.id === 'string' && record.id.trim()
+          ? record.id.trim()
+          : typeof record?.referenceNumber === 'string' && record.referenceNumber.trim()
+            ? record.referenceNumber.trim()
+            : 'UNKNOWN_ID'
+      );
+    }
+  }
+
+  const lockStatusRaw = typeof lockData?.status === 'string' ? lockData.status.trim().toUpperCase() : '';
+  const lockApprovedId =
+    typeof lockData?.approvedGrantId === 'string' && lockData.approvedGrantId.trim()
+      ? lockData.approvedGrantId.trim()
+      : typeof lockData?.lastGrantId === 'string' && lockData.lastGrantId.trim()
+        ? lockData.lastGrantId.trim()
+        : null;
+  const lockApprovedRef =
+    typeof lockData?.approvedReferenceNumber === 'string' && lockData.approvedReferenceNumber.trim()
+      ? lockData.approvedReferenceNumber.trim()
+      : typeof lockData?.referenceNumber === 'string' && lockData.referenceNumber.trim()
+        ? lockData.referenceNumber.trim()
+        : null;
+
+  if (
+    disbursedMatch ||
+    lockData?.hasPaidGrant === true ||
+    lockStatusRaw === 'PAID' ||
+    lockStatusRaw === 'DISBURSED'
+  ) {
+    const blockingRef = disbursedMatch?.referenceNumber || lockApprovedRef || null;
+    const blockingId = disbursedMatch?.id || lockApprovedId || null;
+    const refLabel = blockingRef ? ` (${blockingRef})` : '';
+    return {
+      canApply: false,
+      reasonCode: 'ALREADY_PAID',
+      permanentlyIneligible: true,
+      message: `You have already received grant approval and disbursement${refLabel} under this programme and are not eligible to submit another grant application.`,
+      blockingApplicationId: blockingId,
+      blockingReferenceNumber: blockingRef,
+      rejectedCount,
+      unclassifiedRecordIds,
+    };
+  }
+
+  if (
+    approvedMatch ||
+    lockData?.hasApprovedGrant === true ||
+    lockStatusRaw === 'APPROVED' ||
+    lockStatusRaw === 'PAYMENT_PROCESSING'
+  ) {
+    const blockingRef = approvedMatch?.referenceNumber || lockApprovedRef || null;
+    const blockingId = approvedMatch?.id || lockApprovedId || null;
+    const refLabel = blockingRef ? ` (${blockingRef})` : '';
+    return {
+      canApply: false,
+      reasonCode: 'ALREADY_APPROVED',
+      permanentlyIneligible: true,
+      message: `You have already received grant approval${refLabel} under this programme and are not eligible to submit another grant application.`,
+      blockingApplicationId: blockingId,
+      blockingReferenceNumber: blockingRef,
+      rejectedCount,
+      unclassifiedRecordIds,
+    };
+  }
+
+  if (activeMatch || lockData?.active === true) {
+    const blockingRef =
+      activeMatch?.referenceNumber ||
+      (typeof lockData?.referenceNumber === 'string' && lockData.referenceNumber.trim()
+        ? lockData.referenceNumber.trim()
+        : null);
+    const blockingId =
+      activeMatch?.id ||
+      (typeof lockData?.activeGrantId === 'string' && lockData.activeGrantId.trim()
+        ? lockData.activeGrantId.trim()
+        : null);
+    const refLabel = blockingRef || blockingId || 'in review';
+    return {
+      canApply: false,
+      reasonCode: 'ACTIVE_APPLICATION',
+      permanentlyIneligible: false,
+      message: `You already have an active grant application (${refLabel}). Multiple simultaneous active applications are not permitted.`,
+      blockingApplicationId: blockingId,
+      blockingReferenceNumber: blockingRef,
+      rejectedCount,
+      unclassifiedRecordIds,
+    };
+  }
+
+  return {
+    canApply: true,
+    reasonCode: rejectedCount > 0 ? 'ELIGIBLE_AFTER_REJECTION' : 'ELIGIBLE',
+    permanentlyIneligible: false,
+    message: null,
+    blockingApplicationId: null,
+    blockingReferenceNumber: null,
+    rejectedCount,
+    unclassifiedRecordIds,
+  };
 }
 
 export function toCustomerGrantView(record: StoredGrantApplicationRecord): GrantApplicationCustomerView {
@@ -756,6 +1152,61 @@ function formatSafeOutboxAccountLabel(accountNumber?: string | null, label?: str
   return cleanLabel ? `${cleanLabel} (${masked})` : masked;
 }
 
+function hasCreditedGrantEntry(creditedGrants: unknown, grantId: string): boolean {
+  if (!grantId) return false;
+  if (Array.isArray(creditedGrants)) {
+    return creditedGrants.includes(grantId);
+  }
+  if (creditedGrants && typeof creditedGrants === 'object') {
+    const map = creditedGrants as Record<string, unknown>;
+    return Object.prototype.hasOwnProperty.call(map, grantId) && Boolean(map[grantId]);
+  }
+  return false;
+}
+
+function appendCreditedGrantEntry(
+  creditedGrants: unknown,
+  grantId: string
+): string[] | Record<string, boolean> {
+  if (Array.isArray(creditedGrants)) {
+    const next = [...creditedGrants];
+    if (!next.includes(grantId)) {
+      next.push(grantId);
+    }
+    return next;
+  }
+  if (creditedGrants && typeof creditedGrants === 'object') {
+    const next: Record<string, boolean> = {};
+    for (const [key, val] of Object.entries(creditedGrants as Record<string, unknown>)) {
+      if (val) next[key] = true;
+    }
+    next[grantId] = true;
+    return next;
+  }
+  return [grantId];
+}
+
+function assertFiniteBalanceMetrics(metrics: BalanceMetrics): void {
+  const fields: Array<[string, number]> = [
+    ['checkingBalance', metrics.checkingBalance],
+    ['savingsBalance', metrics.savingsBalance],
+    ['investedBalance', metrics.investedBalance],
+    ['accruedEarnings', metrics.accruedEarnings],
+    ['availableBalance', metrics.availableBalance],
+    ['pendingBalance', metrics.pendingBalance],
+    ['totalBalance', metrics.totalBalance],
+  ];
+  for (const [name, value] of fields) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw makeGrantError(
+        `Customer account balance field "${name}" is corrupted or non-numeric. Manual reconciliation is required before disbursing this grant.`,
+        409,
+        'ACCOUNT_BALANCE_CORRUPT'
+      );
+    }
+  }
+}
+
 export async function createGrantApplication(
   params: {
     authenticatedUid: string;
@@ -796,41 +1247,43 @@ export async function createGrantApplication(
       transaction.get(existingAppsQuery),
     ]);
 
-    if (lockSnap.exists) {
-      const lockData = lockSnap.data() || {};
-      if (lockData.active === true) {
-        throw makeGrantError(
-          `You already have an active grant application (${lockData.referenceNumber || lockData.activeGrantId || 'in review'}). Multiple simultaneous active applications are not permitted.`,
-          409,
-          'DUPLICATE_ACTIVE_APPLICATION'
-        );
-      }
-      if (lockData.hasPaidGrant === true) {
-        throw makeGrantError(
-          'A grant disbursement has already been paid for your account under this programme.',
-          409,
-          'PROGRAMME_GRANT_ALREADY_PAID'
-        );
-      }
+    const lockData = lockSnap.exists ? ((lockSnap.data() || {}) as Record<string, unknown>) : null;
+    const existingRecords = existingAppsSnap.docs.map((docSnap) => ({
+      ...(docSnap.data() as StoredGrantApplicationRecord),
+      id: docSnap.id,
+    }));
+
+    const eligibility = evaluateCustomerGrantEligibility(existingRecords, lockData);
+
+    if (eligibility.unclassifiedRecordIds.length > 0) {
+      console.warn(
+        `[grantService][Eligibility] Unclassified historical grant record(s) found for user ${authenticatedUid}: ${eligibility.unclassifiedRecordIds.join(', ')}. These records were left unchanged and flagged for review.`
+      );
     }
 
-    for (const docSnap of existingAppsSnap.docs) {
-      const existing = docSnap.data() as StoredGrantApplicationRecord;
-      const st = normalizeStatus(existing.status);
-      if (st === 'PENDING_REVIEW' || st === 'UNDER_REVIEW' || st === 'APPROVED' || st === 'PAYMENT_PROCESSING') {
+    if (!eligibility.canApply) {
+      if (eligibility.reasonCode === 'ALREADY_PAID') {
         throw makeGrantError(
-          `You already have an active grant application (${existing.referenceNumber}). Multiple active applications are not permitted.`,
-          409,
-          'DUPLICATE_ACTIVE_APPLICATION'
-        );
-      }
-      if (st === 'PAID') {
-        throw makeGrantError(
-          `A grant application (${existing.referenceNumber}) has already been paid for your account under this programme.`,
+          eligibility.message ||
+            'You have already received grant approval and disbursement under this programme and are not eligible to submit another grant application.',
           409,
           'PROGRAMME_GRANT_ALREADY_PAID'
         );
       }
+      if (eligibility.reasonCode === 'ALREADY_APPROVED') {
+        throw makeGrantError(
+          eligibility.message ||
+            'You have already received grant approval under this programme and are not eligible to submit another grant application.',
+          409,
+          'PROGRAMME_GRANT_ALREADY_APPROVED'
+        );
+      }
+      throw makeGrantError(
+        eligibility.message ||
+          'You already have an active grant application. Multiple simultaneous active applications are not permitted.',
+        409,
+        'DUPLICATE_ACTIVE_APPLICATION'
+      );
     }
 
     const userData = userSnap.exists ? (userSnap.data() || {}) : {};
@@ -954,6 +1407,7 @@ export async function createGrantApplication(
         activeGrantId: grantId,
         referenceNumber,
         status: 'PENDING_REVIEW',
+        hasApprovedGrant: false,
         hasPaidGrant: false,
         updatedAt: nowIso,
       },
@@ -1005,6 +1459,25 @@ export async function createGrantApplication(
     deps,
     'GrantSubmitted'
   );
+  await dispatchGrantSupportMessage(
+    {
+      id: `msg_grant_submitted_${createdRecord.id}`,
+      userId: createdRecord.userId,
+      message: buildGrantSubmittedSupportMessage({
+        recipientName: createdRecord.fullLegalName,
+        referenceNumber: createdRecord.referenceNumber,
+        requestedAmount: createdRecord.requestedAmount,
+        currency: createdRecord.currency,
+      }),
+      timestamp: nowIso,
+      eventType: 'GRANT_APPLICATION_SUBMITTED',
+      referenceId: createdRecord.referenceNumber,
+      grantId: createdRecord.id,
+      userAccountNumber: createdRecord.permanentAccountNumber,
+    },
+    deps,
+    'GrantSubmitted'
+  );
 
   return toCustomerGrantView(createdRecord);
 }
@@ -1026,6 +1499,42 @@ export async function listCustomerGrantApplications(
 
   records.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
   return records.map(toCustomerGrantView);
+}
+
+export async function getCustomerGrantApplicationsWithEligibility(
+  authenticatedUid: string,
+  deps?: GrantServiceDeps
+): Promise<{
+  applications: GrantApplicationCustomerView[];
+  eligibility: GrantEligibilityStatus;
+}> {
+  if (!authenticatedUid || !authenticatedUid.trim()) {
+    throw makeGrantError('Authenticated Monvera customer session is required.', 401, 'UNAUTHORIZED');
+  }
+  const fs = getFirestoreInstance(deps);
+  const [snap, lockSnap] = await Promise.all([
+    fs.collection(GRANT_COLLECTION).where('userId', '==', authenticatedUid).get(),
+    fs.collection(GRANT_ACTIVE_LOCKS_COLLECTION).doc(authenticatedUid).get(),
+  ]);
+
+  const records = snap.docs.map((d) => ({
+    ...(d.data() as StoredGrantApplicationRecord),
+    id: d.id,
+  }));
+  records.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+
+  const lockData = lockSnap.exists ? ((lockSnap.data() || {}) as Record<string, unknown>) : null;
+  const eligibility = evaluateCustomerGrantEligibility(records, lockData);
+  if (eligibility.unclassifiedRecordIds.length > 0) {
+    console.warn(
+      `[grantService][Eligibility] Unclassified historical grant record(s) found for user ${authenticatedUid}: ${eligibility.unclassifiedRecordIds.join(', ')}. These records were left unchanged and flagged for review.`
+    );
+  }
+
+  return {
+    applications: records.map(toCustomerGrantView),
+    eligibility,
+  };
 }
 
 export async function getCustomerGrantApplicationById(
@@ -1167,13 +1676,56 @@ export async function getGrantFundingReserveSummary(
   return formatReserveSummary(snap.id, (snap.data() || {}) as Record<string, unknown>);
 }
 
+function isMissingCompositeIndexError(err: any): boolean {
+  const code = err?.code;
+  const msg = String(err?.message || '').toLowerCase();
+  return code === 9 || code === 'failed-precondition' || msg.includes('requires an index') || msg.includes('failed_precondition');
+}
+
 export async function getGrantFundingReserveLedger(
   deps?: GrantServiceDeps,
   maxEntries: number = 50
 ): Promise<GrantReserveLedgerEntry[]> {
   const fs = getFirestoreInstance(deps);
-  const snap = await fs.collection(GRANT_RESERVE_LEDGER_COLLECTION).get();
-  const entries: GrantReserveLedgerEntry[] = snap.docs
+  const boundedLimit = Math.max(1, Math.min(200, Math.floor(Number(maxEntries)) || 50));
+  const colRef = fs.collection(GRANT_RESERVE_LEDGER_COLLECTION) as any;
+
+  let docs: Array<{ id: string; data: () => Record<string, unknown> | undefined }> = [];
+  let usedBoundedQuery = false;
+
+  if (
+    typeof colRef.where === 'function' &&
+    typeof colRef.where('reserveId', '==', DEFAULT_GRANT_RESERVE_ID)?.orderBy === 'function'
+  ) {
+    try {
+      const q = colRef
+        .where('reserveId', '==', DEFAULT_GRANT_RESERVE_ID)
+        .orderBy('timestamp', 'desc');
+      const limitedQ = typeof q.limit === 'function' ? q.limit(boundedLimit) : q;
+      const snap = await limitedQ.get();
+      docs = snap.docs || [];
+      usedBoundedQuery = true;
+    } catch (err: any) {
+      if (!isMissingCompositeIndexError(err)) throw err;
+      console.warn(
+        '[grantService][getGrantFundingReserveLedger] Missing composite index (reserveId ASC, timestamp DESC); falling back to bounded reserveId query.'
+      );
+    }
+  }
+
+  if (!usedBoundedQuery) {
+    // Full reserve-scoped scan during missing-index fallback so >500 entries never silently omit newer records before sorting
+    if (typeof colRef.where === 'function') {
+      const baseQ = colRef.where('reserveId', '==', DEFAULT_GRANT_RESERVE_ID);
+      const snap = await baseQ.get();
+      docs = snap.docs || [];
+    } else {
+      const snap = await colRef.get();
+      docs = snap.docs || [];
+    }
+  }
+
+  const entries: GrantReserveLedgerEntry[] = docs
     .map((d) => {
       const data = (d.data() || {}) as Record<string, unknown>;
       return {
@@ -1193,9 +1745,15 @@ export async function getGrantFundingReserveLedger(
       };
     })
     .filter((entry) => entry.reserveId === DEFAULT_GRANT_RESERVE_ID)
-    .sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
+    .sort((a, b) => {
+      const diff = new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime();
+      if (diff !== 0) return diff;
+      // Match Firestore UTF-8/ASCII __name__ DESC tie-breaker order
+      if (a.id === b.id) return 0;
+      return a.id < b.id ? 1 : -1;
+    });
 
-  return entries.slice(0, Math.max(1, Math.min(200, maxEntries)));
+  return entries.slice(0, boundedLimit);
 }
 
 export async function provisionGrantFundingReserve(
@@ -1535,29 +2093,173 @@ export async function provisionGrantFundingReserve(
   };
 }
 
+export interface ListAdminGrantApplicationsOptions {
+  limit?: number;
+  cursor?: string;
+  status?: GrantApplicationStatus;
+  paymentStatus?: GrantPaymentStatus;
+  reserveLedgerLimit?: number;
+}
+
 export async function listAdminGrantApplications(
-  deps?: GrantServiceDeps
+  deps?: GrantServiceDeps,
+  options?: ListAdminGrantApplicationsOptions
 ): Promise<{
   applications: GrantApplicationAdminView[];
   summary: GrantAdminSummaryCounts;
+  summaryScope: GrantAdminSummaryScope;
   fundingReserve: GrantFundingReserveSummary;
   reserveHistory: GrantReserveLedgerEntry[];
+  pagination: {
+    limit: number;
+    returned: number;
+    hasMore: boolean;
+    nextCursor: string | null;
+  };
 }> {
   const fs = getFirestoreInstance(deps);
-  const [snap, fundingReserve, reserveHistory] = await Promise.all([
-    fs.collection(GRANT_COLLECTION).get(),
+  const boundedLimit = Math.max(1, Math.min(250, Math.floor(Number(options?.limit)) || 100));
+  const fetchLimit = boundedLimit + 1;
+  const rawCursor = typeof options?.cursor === 'string' && options.cursor.trim() ? options.cursor.trim() : null;
+  const parseGrantCursor = (value: string | null): { submittedAt: string; id: string | null } | null => {
+    if (!value) return null;
+    const sepIdx = value.indexOf('::');
+    if (sepIdx === -1) {
+      return { submittedAt: value, id: null };
+    }
+    const ts = value.slice(0, sepIdx).trim();
+    const docId = value.slice(sepIdx + 2).trim();
+    if (!ts) return null;
+    return { submittedAt: ts, id: docId || null };
+  };
+  const parsedCursor = parseGrantCursor(rawCursor);
+  const statusFilter = options?.status;
+  const paymentStatusFilter = options?.paymentStatus;
+  const reserveLedgerLimit = options?.reserveLedgerLimit ?? 50;
+
+  const colRef = fs.collection(GRANT_COLLECTION) as any;
+
+  const fetchGrantDocs = async (): Promise<{
+    docs: Array<{ id: string; data: () => Record<string, unknown> | undefined }>;
+    appliedOrderAndLimit: boolean;
+  }> => {
+    let q: any = colRef;
+    let hasFilter = false;
+    if (statusFilter && typeof q.where === 'function') {
+      q = q.where('status', '==', statusFilter);
+      hasFilter = true;
+    }
+    if (paymentStatusFilter && typeof q.where === 'function') {
+      q = q.where('paymentStatus', '==', paymentStatusFilter);
+      hasFilter = true;
+    }
+
+    if (typeof q.orderBy === 'function') {
+      try {
+        let orderedQ = q.orderBy('submittedAt', 'desc');
+        if (parsedCursor && typeof orderedQ.startAfter === 'function') {
+          let cursorApplied = false;
+          if (parsedCursor.id && typeof colRef.doc === 'function') {
+            try {
+              const cursorSnap = await colRef.doc(parsedCursor.id).get();
+              if (cursorSnap?.exists) {
+                orderedQ = orderedQ.startAfter(cursorSnap);
+                cursorApplied = true;
+              }
+            } catch {
+              // Fall back to timestamp cursor filtering below if anchor snapshot lookup fails
+            }
+          }
+          if (!cursorApplied && !parsedCursor.id) {
+            orderedQ = orderedQ.startAfter(parsedCursor.submittedAt);
+            cursorApplied = true;
+          }
+          // When a composite cursor anchor document was deleted, skip ordered startAfter(ts) so tied records are not dropped
+          if (!cursorApplied && parsedCursor.id) {
+            throw Object.assign(new Error('Composite cursor anchor missing; using full fallback sort.'), {
+              code: 'failed-precondition',
+            });
+          }
+        }
+        if (typeof orderedQ.limit === 'function') {
+          orderedQ = orderedQ.limit(fetchLimit);
+        }
+        const snap = await orderedQ.get();
+        return { docs: snap.docs || [], appliedOrderAndLimit: true };
+      } catch (err: any) {
+        if (!isMissingCompositeIndexError(err)) throw err;
+        console.warn(
+          `[grantService][listAdminGrantApplications] Missing composite index for ordered query (hasFilter=${hasFilter}); falling back to full candidate scan.`
+        );
+      }
+    }
+
+    // Full candidate scan during missing-index fallback so >1,000 applications never silently omit newer records before sorting
+    const fallbackQ = hasFilter ? q : colRef;
+    const snap = await fallbackQ.get();
+    return { docs: snap.docs || [], appliedOrderAndLimit: false };
+  };
+
+  const [grantFetch, fundingReserve, reserveHistory] = await Promise.all([
+    fetchGrantDocs(),
     getGrantFundingReserveSummary(deps),
-    getGrantFundingReserveLedger(deps),
+    getGrantFundingReserveLedger(deps, reserveLedgerLimit),
   ]);
 
-  const rawRecords = snap.docs.map((d) => ({
-    ...(d.data() as StoredGrantApplicationRecord),
+  let rawRecords = grantFetch.docs.map((d) => ({
+    ...((d.data() || {}) as unknown as StoredGrantApplicationRecord),
     id: d.id,
   }));
 
+  if (statusFilter) {
+    rawRecords = rawRecords.filter((r) => r.status === statusFilter);
+  }
+  if (paymentStatusFilter) {
+    rawRecords = rawRecords.filter((r) => r.paymentStatus === paymentStatusFilter);
+  }
+
+  rawRecords.sort((a, b) => {
+    const diff = new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime();
+    if (diff !== 0) return diff;
+    // Match Firestore UTF-8/ASCII __name__ DESC tie-breaker order
+    const idA = String(a.id || '');
+    const idB = String(b.id || '');
+    if (idA === idB) return 0;
+    return idA < idB ? 1 : -1;
+  });
+
+  const fullFilteredSummaryFallback: GrantAdminSummaryCounts | null = !grantFetch.appliedOrderAndLimit
+    ? computeAdminSummaryCounts(rawRecords as unknown as GrantApplicationAdminView[])
+    : null;
+
+  if (!grantFetch.appliedOrderAndLimit && parsedCursor) {
+    const cursorMs = new Date(parsedCursor.submittedAt).getTime();
+    if (Number.isFinite(cursorMs)) {
+      rawRecords = rawRecords.filter((r) => {
+        const recMs = new Date(r.submittedAt).getTime();
+        if (recMs < cursorMs) return true;
+        if (recMs === cursorMs && parsedCursor.id) {
+          return String(r.id || '') < parsedCursor.id;
+        }
+        return false;
+      });
+    }
+  }
+
+  const hasMore = rawRecords.length > boundedLimit;
+  const pageRecords = rawRecords.slice(0, boundedLimit);
+  const lastRecord = pageRecords.length > 0 ? pageRecords[pageRecords.length - 1] : null;
+  const nextRecord = hasMore ? rawRecords[boundedLimit] : null;
+  const nextCursor =
+    hasMore && lastRecord
+      ? nextRecord && new Date(nextRecord.submittedAt).getTime() === new Date(lastRecord.submittedAt).getTime()
+        ? `${lastRecord.submittedAt}::${lastRecord.id}`
+        : lastRecord.submittedAt
+      : null;
+
   // Resolve applicant usernames strictly from authoritative users/{uid} docs (never invent usernames)
   const uniqueUserIds = Array.from(
-    new Set(rawRecords.map((r) => r.userId).filter((uid): uid is string => typeof uid === 'string' && uid.trim() !== ''))
+    new Set(pageRecords.map((r) => r.userId).filter((uid): uid is string => typeof uid === 'string' && uid.trim() !== ''))
   );
   const usernameMap = new Map<string, string | null>();
   await Promise.all(
@@ -1577,15 +2279,130 @@ export async function listAdminGrantApplications(
     })
   );
 
-  const applications = rawRecords
-    .map((record) => toAdminGrantView(record, usernameMap.get(record.userId) ?? null))
-    .sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+  const applications = pageRecords.map((record) =>
+    toAdminGrantView(record, usernameMap.get(record.userId) ?? null)
+  );
+
+  const resolveFilteredSummaryCounts = async (): Promise<{
+    summary: GrantAdminSummaryCounts;
+    summaryScope: GrantAdminSummaryScope;
+  }> => {
+    // Missing-index fallback already fetched all matching records; summarize full pre-cursor set with zero extra reads
+    if (fullFilteredSummaryFallback) {
+      return { summary: fullFilteredSummaryFallback, summaryScope: 'COMPLETE' };
+    }
+
+    // Single complete page (no cursor, no extra records beyond limit) already holds the full filtered set
+    if (!parsedCursor && !hasMore) {
+      return { summary: computeAdminSummaryCounts(applications), summaryScope: 'COMPLETE' };
+    }
+
+    const runCount = async (queryRef: any): Promise<number | null> => {
+      if (!queryRef || typeof queryRef.count !== 'function') return null;
+      const agg = queryRef.count();
+      if (!agg || typeof agg.get !== 'function') return null;
+      const aggSnap = await agg.get();
+      const rawCount = aggSnap?.data?.()?.count;
+      return typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0 ? rawCount : null;
+    };
+
+    const buildFilteredQuery = (statusVal?: GrantApplicationStatus) => {
+      let qAgg: any = colRef;
+      if (statusVal && typeof qAgg.where === 'function') {
+        qAgg = qAgg.where('status', '==', statusVal);
+      }
+      if (paymentStatusFilter && typeof qAgg.where === 'function') {
+        qAgg = qAgg.where('paymentStatus', '==', paymentStatusFilter);
+      }
+      return qAgg;
+    };
+
+    if (typeof colRef.count === 'function') {
+      try {
+        if (statusFilter) {
+          const filteredCount = await runCount(buildFilteredQuery(statusFilter));
+          if (filteredCount !== null) {
+            return {
+              summary: {
+                total: filteredCount,
+                pendingReview: statusFilter === 'PENDING_REVIEW' ? filteredCount : 0,
+                underReview: statusFilter === 'UNDER_REVIEW' ? filteredCount : 0,
+                approved: statusFilter === 'APPROVED' ? filteredCount : 0,
+                rejected: statusFilter === 'REJECTED' ? filteredCount : 0,
+                paymentProcessing: statusFilter === 'PAYMENT_PROCESSING' ? filteredCount : 0,
+                paid: statusFilter === 'PAID' ? filteredCount : 0,
+              },
+              summaryScope: 'COMPLETE',
+            };
+          }
+        } else {
+          const [
+            totalCount,
+            pendingReviewCount,
+            underReviewCount,
+            approvedCount,
+            rejectedCount,
+            paymentProcessingCount,
+            paidCount,
+          ] = await Promise.all([
+            runCount(buildFilteredQuery()),
+            runCount(buildFilteredQuery('PENDING_REVIEW')),
+            runCount(buildFilteredQuery('UNDER_REVIEW')),
+            runCount(buildFilteredQuery('APPROVED')),
+            runCount(buildFilteredQuery('REJECTED')),
+            runCount(buildFilteredQuery('PAYMENT_PROCESSING')),
+            runCount(buildFilteredQuery('PAID')),
+          ]);
+
+          if (
+            totalCount !== null &&
+            pendingReviewCount !== null &&
+            underReviewCount !== null &&
+            approvedCount !== null &&
+            rejectedCount !== null &&
+            paymentProcessingCount !== null &&
+            paidCount !== null
+          ) {
+            return {
+              summary: {
+                total: totalCount,
+                pendingReview: pendingReviewCount,
+                underReview: underReviewCount,
+                approved: approvedCount,
+                rejected: rejectedCount,
+                paymentProcessing: paymentProcessingCount,
+                paid: paidCount,
+              },
+              summaryScope: 'COMPLETE',
+            };
+          }
+        }
+      } catch (err: any) {
+        console.warn(
+          '[grantService][listAdminGrantApplications] Aggregate summary count() query failed; avoiding full-collection scan and falling back to page summary:',
+          err?.message || err
+        );
+      }
+    }
+
+    // Safe bounded fallback (never triggers an unbounded full-collection read solely for summary cards)
+    return { summary: computeAdminSummaryCounts(applications), summaryScope: 'PAGE_ONLY' };
+  };
+
+  const { summary, summaryScope } = await resolveFilteredSummaryCounts();
 
   return {
     applications,
-    summary: computeAdminSummaryCounts(applications),
+    summary,
+    summaryScope,
     fundingReserve,
     reserveHistory,
+    pagination: {
+      limit: boundedLimit,
+      returned: applications.length,
+      hasMore,
+      nextCursor,
+    },
   };
 }
 
@@ -1966,13 +2783,22 @@ export async function reviewGrantApplication(
       };
     }
 
-    // Approve (validate bounds <= requestedAmount, verify funding reserve, credit atomically & idempotently if authorized)
+    // Approve (Stage 1 ONLY — record approved amount & APPROVED status without crediting customer or deducting reserve).
+    // Actual balance crediting, reserve deduction, ledger persistence, and PAID transition happen exclusively in Stage 2 (updateGrantPaymentStatus).
     const finalApprovedAmount = validatedApprovedAmount!;
-    if (finalApprovedAmount > existing.requestedAmount) {
+    const requestedAmount = roundUsd(Number(existing.requestedAmount ?? 0));
+    if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+      throw makeGrantError(
+        'Application does not have a valid requested amount.',
+        400,
+        'INVALID_REQUESTED_AMOUNT'
+      );
+    }
+    if (finalApprovedAmount > requestedAmount) {
       throw makeGrantError(
         `Final approved amount ($${finalApprovedAmount.toLocaleString('en-US', {
           minimumFractionDigits: 2,
-        })}) cannot exceed the applicant's requested amount ($${existing.requestedAmount.toLocaleString('en-US', {
+        })}) cannot exceed the applicant's requested amount ($${requestedAmount.toLocaleString('en-US', {
           minimumFractionDigits: 2,
         })}).`,
         400,
@@ -1984,17 +2810,21 @@ export async function reviewGrantApplication(
     const deterministicTxId = `tx_grant_${existing.id}`;
     const paymentReference = `MV-GRNT-PAY-${existing.referenceNumber}`;
     const ledgerId = `gle_${existing.id}`;
+    const reserveDisbId = `grl_disb_${existing.id}`;
 
     const userRef = fs.collection('users').doc(existing.userId);
     const accRef = fs.collection('accounts').doc(existing.userId);
     const txRef = fs.collection('transactions').doc(deterministicTxId);
     const ledgerRef = fs.collection(GRANT_LEDGER_COLLECTION).doc(ledgerId);
+    const reserveDisbRef = fs.collection(GRANT_RESERVE_LEDGER_COLLECTION).doc(reserveDisbId);
 
-    const [reserveSnap, userSnap, accSnap, txSnap] = await Promise.all([
+    const [reserveSnap, userSnap, accSnap, txSnap, ledgerSnap, reserveDisbSnap] = await Promise.all([
       transaction.get(reserveRef),
       transaction.get(userRef),
       transaction.get(accRef),
       transaction.get(txRef),
+      transaction.get(ledgerRef),
+      transaction.get(reserveDisbRef),
     ]);
 
     const userData = userSnap.exists ? (userSnap.data() || {}) : {};
@@ -2007,11 +2837,16 @@ export async function reviewGrantApplication(
 
     // Exactly-once credit protection check (before status checks if repeated retry hits)
     const accAlreadyCredited =
-      accSnap.exists &&
-      Array.isArray(uidAccData?.creditedGrants) &&
-      uidAccData!.creditedGrants.includes(existing.id);
+      accSnap.exists && hasCreditedGrantEntry(uidAccData?.creditedGrants, existing.id);
 
-    if (existing.credited || existing.creditedTransactionId || accAlreadyCredited || txSnap.exists) {
+    if (
+      existing.credited ||
+      existing.creditedTransactionId ||
+      accAlreadyCredited ||
+      txSnap.exists ||
+      ledgerSnap.exists ||
+      reserveDisbSnap.exists
+    ) {
       return {
         record: existing,
         creditedNow: false,
@@ -2031,286 +2866,36 @@ export async function reviewGrantApplication(
     const reserveData = reserveSnap.exists ? (reserveSnap.data() as Record<string, unknown>) : null;
     const fundingCheck = isAuthorizedReserveSufficient(reserveData, finalApprovedAmount);
 
-    // If funding source is NOT verified/authorized/sufficient, record APPROVED safely without creating money
-    if (!fundingCheck.ok) {
-      const approvedBody = buildGrantApprovedMessage({
-        recipientName: existing.fullLegalName,
-        referenceNumber: existing.referenceNumber,
-        approvedAmount: finalApprovedAmount,
-        requestedAmount: existing.requestedAmount,
-        currency: existing.currency || 'USD',
-      });
-      let approvedOutboxBatch: Awaited<ReturnType<typeof prepareNotificationOutboxBatch>> = {
-        readyItems: [],
-        invalidItems: [],
-      };
-      try {
-        approvedOutboxBatch = await prepareOutboxFn(transaction, fs, [
-          {
-            userId: existing.userId,
-            transactionId: existing.id,
-            referenceNumber: existing.referenceNumber,
-            eventKey: `${existing.id}:APPROVED`,
-            lifecycleStage: 'COMPLETED',
-            dispatchType: 'SYSTEM',
-            category: 'SYSTEM',
-            nowIso,
-            payload: {
-              title: 'Grant Application Approved — Monvera',
-              body: approvedBody,
-              description: `Monvera Grant Approved (${existing.referenceNumber})`,
-              direction: 'INFO',
-              actionUrl: '/dashboard?view=grants',
-              amount: finalApprovedAmount,
-              currency: existing.currency || 'USD',
-              recipientName: existing.fullLegalName,
-              accountMasked: formatSafeOutboxAccountLabel(resolvedPan, 'Checking'),
-            },
-          },
-        ]);
-      } catch (outboxPrepErr: any) {
-        console.warn(
-          `[Outbox][GrantApproved] Failed to prepare notification outbox batch for ${existing.id}:`,
-          outboxPrepErr?.message || outboxPrepErr
-        );
-      }
-
-      const heldAuditEntries: GrantAuditEntry[] = [
-        {
-          action: 'APPLICATION_APPROVED',
-          actorUid: adminUid,
-          actorRole: 'admin',
-          actorEmail: adminEmail || undefined,
-          timestamp: nowIso,
-          details: `Approved for $${finalApprovedAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })} USD.`,
-        },
-        {
-          action: 'GRANT_AMOUNT_APPROVED',
-          actorUid: adminUid,
-          actorRole: 'admin',
-          actorEmail: adminEmail || undefined,
-          timestamp: nowIso,
-          details: `Final approved amount set to $${finalApprovedAmount.toLocaleString('en-US', {
-            minimumFractionDigits: 2,
-          })} USD.`,
-        },
-        {
-          action: 'DISBURSEMENT_HELD_UNFUNDED',
-          actorUid: adminUid,
-          actorRole: 'system',
-          timestamp: nowIso,
-          details: fundingCheck.reason,
-        },
-      ];
-
-      const approvedAwaitingFunding: StoredGrantApplicationRecord = {
-        ...existing,
-        status: 'APPROVED',
-        approvedAmount: finalApprovedAmount,
-        paymentStatus: 'AWAITING_FUNDING',
-        credited: false,
-        creditHoldReason: fundingCheck.reason || 'Authorized grant funding pending confirmation.',
-        fundingReserveId: DEFAULT_GRANT_RESERVE_ID,
-        reviewNotes: reviewNotes || existing.reviewNotes || null,
-        reviewedByUid: adminUid,
-        reviewedByEmail: adminEmail || null,
-        reviewedAt: nowIso,
-        approvedAt: nowIso,
-        updatedAt: nowIso,
-        auditTrail: [
-          ...existingAudit,
-          ...heldAuditEntries,
-        ],
-      };
-
-      transaction.set(grantRef, approvedAwaitingFunding, { merge: true });
-      transaction.set(lockRef, { status: 'APPROVED', active: true, updatedAt: nowIso }, { merge: true });
-      writeCentralAdminAuditEntriesInTransaction(transaction, fs, {
-        grantId: existing.id,
-        grantReferenceNumber: existing.referenceNumber,
-        programmeId: existing.programmeId,
-        targetUserId: existing.userId,
-        targetAccountNumber: resolvedPan,
-        adminUid,
-        adminEmail,
-        amount: finalApprovedAmount,
-        entries: heldAuditEntries,
-      });
-      try {
-        outboxWriteResult = writeOutboxFn(transaction, approvedOutboxBatch);
-      } catch (outboxWriteErr: any) {
-        console.warn(
-          `[Outbox][GrantApproved] Failed to enqueue notification outbox batch for ${existing.id}:`,
-          outboxWriteErr?.message || outboxWriteErr
-        );
-        outboxWriteResult = null;
-      }
-      lifecycleNotifyContext = {
-        event: 'APPROVED_HELD',
-        outboxContext: 'GrantApproved',
-        outboxKey: existing.id,
-        txId: existing.id,
-        userId: existing.userId,
-        amount: finalApprovedAmount,
-        requestedAmount: existing.requestedAmount,
-        referenceNumber: existing.referenceNumber,
-        recipientName: existing.fullLegalName,
-        accountNumber: resolvedPan,
-      };
-
-      return {
-        record: approvedAwaitingFunding,
-        creditedNow: false,
-        isDuplicateCredit: false,
-        message: `Application ${existing.referenceNumber} approved for $${finalApprovedAmount.toLocaleString('en-US', {
-          minimumFractionDigits: 2,
-        })}. Disbursement is held because authorized grant funding is not yet verified/available.`,
-      };
-    }
-
-    // Verified & Funded path: resolve authoritative account & perform atomic legacy migration if needed
-    const migrationRes = await resolveAndMigrateAuthoritativeAccountInTransaction({
-      transaction,
-      fs,
-      userId: existing.userId,
-      nowIso,
-      prefetchedUserSnap: userSnap,
-      prefetchedUidAccSnap: accSnap,
-      fallbackAccountNumber: existing.permanentAccountNumber,
-      fallbackEmail: existing.email,
-      operationContext: 'grant_disbursement',
-      actorUid: adminUid,
-      actorEmail: adminEmail || null,
-    });
-
-    if (migrationRes.status === 'CONFLICT') {
-      migrationRes.applyConflictFlagsInTransaction(transaction);
-      return {
-        abortedForConflict: true as const,
-        conflictReason:
-          migrationRes.conflictReason ||
-          'Conflicting account balances require manual reconciliation before grant disbursement.',
-        creditedNow: false,
-        isDuplicateCredit: false,
-      };
-    }
-
-    if (migrationRes.status === 'OWNERSHIP_REJECTED') {
-      throw makeGrantError(
-        migrationRes.ownershipError || 'Legacy account ownership verification failed.',
-        403,
-        'LEGACY_OWNERSHIP_VERIFICATION_FAILED'
-      );
-    }
-
-    const effectivePan = migrationRes.cleanPan || resolvedPan;
-    const baseMetrics: BalanceMetrics =
-      migrationRes.authoritativeData
-        ? normalizeBalanceMetricsFromDoc(existing.userId, migrationRes.authoritativeData, effectivePan)
-        : {
-            checkingBalance: 0,
-            savingsBalance: 0,
-            investedBalance: 0,
-            accruedEarnings: 0,
-            totalBalance: 0,
-            availableBalance: 0,
-            pendingBalance: 0,
-            loanBalance: 0,
-            accounts: buildDefaultAccounts(existing.userId, 0, 0, effectivePan),
-          };
-
-    const newChecking = roundUsd(baseMetrics.checkingBalance + finalApprovedAmount);
-    const newAvailable = roundUsd(baseMetrics.availableBalance + finalApprovedAmount);
-    const newTotal = roundUsd(
-      newChecking +
-        baseMetrics.savingsBalance +
-        baseMetrics.investedBalance +
-        baseMetrics.accruedEarnings
-    );
-
-    const hasCheckingAccount = baseMetrics.accounts.some((a) => a.type === 'CHECKING');
-    const updatedAccounts = hasCheckingAccount
-      ? baseMetrics.accounts.map((a) =>
-          a.type === 'CHECKING'
-            ? { ...a, balance: newChecking, availableBalance: newAvailable }
-            : a
-        )
-      : [
-          ...buildDefaultAccounts(existing.userId, newChecking, baseMetrics.savingsBalance, resolvedPan).slice(0, 1),
-          ...baseMetrics.accounts,
-        ];
-
-    const existingCreditedGrants: string[] = Array.isArray(uidAccData?.creditedGrants)
-      ? [...uidAccData!.creditedGrants]
-      : [];
-    if (!existingCreditedGrants.includes(existing.id)) {
-      existingCreditedGrants.push(existing.id);
-    }
-
-    const creditTransaction: Transaction = {
-      id: deterministicTxId,
-      referenceNumber: paymentReference,
-      clientRequestId: `grant_credit_${existing.id}`,
-      type: 'DEPOSIT',
-      amount: finalApprovedAmount,
-      currency: 'USD',
-      status: 'COMPLETED',
-      userId: existing.userId,
-      senderUserId: 'monvera_grant_treasury',
-      senderName: 'Monvera Grant Treasury',
-      senderAccountNumber: 'MVB-GRANT-001',
-      recipientUserId: existing.userId,
+    const approvedBody = buildGrantApprovedMessage({
       recipientName: existing.fullLegalName,
-      recipientAccountNumber: resolvedPan,
-      fee: 0,
-      description: `Monvera Christmas & New Year Grant Disbursement (${existing.referenceNumber})`,
-      category: 'Rewards',
-      paymentProviderRef: paymentReference,
-      createdAt: nowIso,
-      completedAt: nowIso,
-      metadata: {
-        isGrantDisbursement: true,
-        grantId: existing.id,
-        grantReferenceNumber: existing.referenceNumber,
-        programmeId: existing.programmeId,
-        verifiedFundingSource: fundingCheck.sourceName,
-        approvedByUid: adminUid,
-        creditedAt: nowIso,
-      },
-    };
-
-    let outboxBatch: Awaited<ReturnType<typeof prepareNotificationOutboxBatch>> = {
+      referenceNumber: existing.referenceNumber,
+      approvedAmount: finalApprovedAmount,
+      requestedAmount,
+      currency: existing.currency || 'USD',
+    });
+    let approvedOutboxBatch: Awaited<ReturnType<typeof prepareNotificationOutboxBatch>> = {
       readyItems: [],
       invalidItems: [],
     };
     try {
-      outboxBatch = await prepareOutboxFn(transaction, fs, [
+      approvedOutboxBatch = await prepareOutboxFn(transaction, fs, [
         {
           userId: existing.userId,
-          transactionId: deterministicTxId,
-          referenceNumber: paymentReference,
-          eventKey: `${deterministicTxId}:COMPLETED`,
+          transactionId: existing.id,
+          referenceNumber: existing.referenceNumber,
+          eventKey: `${existing.id}:APPROVED`,
           lifecycleStage: 'COMPLETED',
-          dispatchType: 'MONEY_RECEIVED',
-          category: 'TRANSACTION',
+          dispatchType: 'SYSTEM',
+          category: 'SYSTEM',
           nowIso,
           payload: {
-            title: 'Grant Approved & Credited — Monvera',
-            body: buildGrantDisbursedMessage({
-              recipientName: existing.fullLegalName,
-              referenceNumber: existing.referenceNumber,
-              amount: finalApprovedAmount,
-              requestedAmount: existing.requestedAmount,
-              paymentReference,
-              destinationLabel: formatSafeOutboxAccountLabel(resolvedPan, 'Checking'),
-              currency: existing.currency || 'USD',
-            }),
-            description: `Monvera Grant Disbursement (${existing.referenceNumber})`,
-            direction: 'CREDIT',
-            actionUrl: '/dashboard?view=transactions',
+            title: 'Grant Application Approved — Monvera',
+            body: approvedBody,
+            description: `Monvera Grant Approved (${existing.referenceNumber})`,
+            direction: 'INFO',
+            actionUrl: '/dashboard?view=grants',
             amount: finalApprovedAmount,
             currency: existing.currency || 'USD',
-            senderName: 'Monvera Grant Treasury',
             recipientName: existing.fullLegalName,
             accountMasked: formatSafeOutboxAccountLabel(resolvedPan, 'Checking'),
           },
@@ -2318,13 +2903,12 @@ export async function reviewGrantApplication(
       ]);
     } catch (outboxPrepErr: any) {
       console.warn(
-        `[Outbox][GrantDisbursement] Failed to prepare notification outbox batch for transaction ${deterministicTxId}:`,
+        `[Outbox][GrantApproved] Failed to prepare notification outbox batch for ${existing.id}:`,
         outboxPrepErr?.message || outboxPrepErr
       );
     }
 
-    const newReserveBalance = roundUsd(fundingCheck.availableBalance - finalApprovedAmount);
-    const paidAuditEntries: GrantAuditEntry[] = [
+    const approvalAuditEntries: GrantAuditEntry[] = [
       {
         action: 'APPLICATION_APPROVED',
         actorUid: adminUid,
@@ -2339,37 +2923,31 @@ export async function reviewGrantApplication(
         actorRole: 'admin',
         actorEmail: adminEmail || undefined,
         timestamp: nowIso,
-        details: `Final approved amount: $${finalApprovedAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })} USD.`,
-      },
-      {
-        action: 'GRANT_CREDITED',
-        actorUid: adminUid,
-        actorRole: 'system',
-        timestamp: nowIso,
-        details: `Credited $${finalApprovedAmount.toLocaleString('en-US', {
+        details: `Final approved amount set to $${finalApprovedAmount.toLocaleString('en-US', {
           minimumFractionDigits: 2,
-        })} USD from verified reserve (${fundingCheck.sourceName}); Tx: ${deterministicTxId}, Ref: ${paymentReference}.`,
-      },
-      {
-        action: 'PAYMENT_STATUS_UPDATED',
-        actorUid: adminUid,
-        actorRole: 'system',
-        timestamp: nowIso,
-        details: `Status set to PAID (${paymentReference}).`,
+        })} USD.`,
       },
     ];
 
-    const paidRecord: StoredGrantApplicationRecord = {
+    if (!fundingCheck.ok) {
+      approvalAuditEntries.push({
+        action: 'DISBURSEMENT_HELD_UNFUNDED',
+        actorUid: adminUid,
+        actorRole: 'system',
+        timestamp: nowIso,
+        details: fundingCheck.reason,
+      });
+    }
+
+    const approvedAwaitingDisbursement: StoredGrantApplicationRecord = {
       ...existing,
-      status: 'PAID',
+      status: 'APPROVED',
       approvedAmount: finalApprovedAmount,
-      paymentStatus: 'PAID',
-      paymentReference,
-      credited: true,
-      creditedAmount: finalApprovedAmount,
-      creditedTransactionId: deterministicTxId,
-      paidAt: nowIso,
-      creditHoldReason: null,
+      paymentStatus: 'AWAITING_FUNDING',
+      credited: false,
+      creditHoldReason: fundingCheck.ok
+        ? null
+        : fundingCheck.reason || 'Authorized grant funding pending confirmation.',
       fundingReserveId: DEFAULT_GRANT_RESERVE_ID,
       reviewNotes: reviewNotes || existing.reviewNotes || null,
       reviewedByUid: adminUid,
@@ -2379,92 +2957,23 @@ export async function reviewGrantApplication(
       updatedAt: nowIso,
       auditTrail: [
         ...existingAudit,
-        ...paidAuditEntries,
+        ...approvalAuditEntries,
       ],
     };
 
-    // WRITE PHASE ONLY
-    transaction.set(
-      reserveRef,
-      {
-        availableBalance: newReserveBalance,
-        totalDisbursed: roundUsd(Number(reserveData?.totalDisbursed ?? 0) + finalApprovedAmount),
-        updatedAt: nowIso,
-      },
-      { merge: true }
-    );
-    const reserveDisbRef = fs.collection(GRANT_RESERVE_LEDGER_COLLECTION).doc(`grl_disb_${existing.id}`);
-    transaction.set(reserveDisbRef, {
-      id: `grl_disb_${existing.id}`,
-      reserveId: DEFAULT_GRANT_RESERVE_ID,
-      action: 'RESERVE_DISBURSEMENT',
-      amount: roundUsd(-finalApprovedAmount),
-      balanceAfter: newReserveBalance,
-      currency: 'USD',
-      fundingSource: fundingCheck.sourceName,
-      fundingReference: paymentReference,
-      fundingAuthorized: true,
-      actorUid: adminUid,
-      actorEmail: adminEmail || null,
-      notes: `Grant disbursement for ${existing.referenceNumber} (Tx: ${deterministicTxId}).`,
-      timestamp: nowIso,
-    });
-
-    transaction.set(
-      accRef,
-      {
-        userId: existing.userId,
-        permanentAccountNumber: resolvedPan,
-        checkingBalance: newChecking,
-        savingsBalance: baseMetrics.savingsBalance,
-        investedBalance: baseMetrics.investedBalance,
-        accruedEarnings: baseMetrics.accruedEarnings,
-        totalBalance: newTotal,
-        availableBalance: newAvailable,
-        pendingBalance: baseMetrics.pendingBalance,
-        loanBalance: baseMetrics.loanBalance ?? 0,
-        accounts: updatedAccounts,
-        creditedGrants: existingCreditedGrants,
-        ...migrationRes.uidMigrationFields,
-        updatedAt: nowIso,
-      },
-      { merge: true }
-    );
-    migrationRes.applyLegacyRetirementInTransaction(transaction);
-
-    transaction.set(txRef, creditTransaction);
-    transaction.set(ledgerRef, {
-      id: ledgerId,
-      transactionId: deterministicTxId,
-      grantId: existing.id,
-      grantReferenceNumber: existing.referenceNumber,
-      paymentReference,
-      userId: existing.userId,
-      accountId: `acc_chk_${existing.userId}`,
-      entryType: 'CREDIT',
-      amount: finalApprovedAmount,
-      currency: 'USD',
-      balanceAfter: newChecking,
-      fundingSource: fundingCheck.sourceName,
-      fundingReserveId: DEFAULT_GRANT_RESERVE_ID,
-      approvedByUid: adminUid,
-      timestamp: nowIso,
-    });
-
-    transaction.set(grantRef, paidRecord, { merge: true });
+    transaction.set(grantRef, approvedAwaitingDisbursement, { merge: true });
     transaction.set(
       lockRef,
       {
-        userId: existing.userId,
-        active: false,
-        hasPaidGrant: true,
-        lastGrantId: existing.id,
-        status: 'PAID',
+        status: 'APPROVED',
+        active: true,
+        hasApprovedGrant: true,
+        approvedGrantId: existing.id,
+        approvedReferenceNumber: existing.referenceNumber,
         updatedAt: nowIso,
       },
       { merge: true }
     );
-
     writeCentralAdminAuditEntriesInTransaction(transaction, fs, {
       grantId: existing.id,
       grantReferenceNumber: existing.referenceNumber,
@@ -2474,45 +2983,43 @@ export async function reviewGrantApplication(
       adminUid,
       adminEmail,
       amount: finalApprovedAmount,
-      entries: paidAuditEntries,
+      entries: approvalAuditEntries,
     });
-
     try {
-      outboxWriteResult = writeOutboxFn(transaction, outboxBatch);
+      outboxWriteResult = writeOutboxFn(transaction, approvedOutboxBatch);
     } catch (outboxWriteErr: any) {
       console.warn(
-        `[Outbox][GrantDisbursement] Failed to enqueue notification outbox batch for transaction ${deterministicTxId}:`,
+        `[Outbox][GrantApproved] Failed to enqueue notification outbox batch for ${existing.id}:`,
         outboxWriteErr?.message || outboxWriteErr
       );
       outboxWriteResult = null;
     }
     lifecycleNotifyContext = {
-      event: 'PAID',
-      outboxContext: 'GrantDisbursement',
-      outboxKey: deterministicTxId,
-      txId: deterministicTxId,
+      event: 'APPROVED_HELD',
+      outboxContext: 'GrantApproved',
+      outboxKey: existing.id,
+      txId: existing.id,
       userId: existing.userId,
       amount: finalApprovedAmount,
-      requestedAmount: existing.requestedAmount,
+      requestedAmount,
       referenceNumber: existing.referenceNumber,
-      paymentReference,
       recipientName: existing.fullLegalName,
       accountNumber: resolvedPan,
     };
 
     return {
-      record: paidRecord,
-      creditedNow: true,
+      record: approvedAwaitingDisbursement,
+      creditedNow: false,
       isDuplicateCredit: false,
-      message: `Application ${existing.referenceNumber} approved and $${finalApprovedAmount.toLocaleString('en-US', {
-        minimumFractionDigits: 2,
-      })} USD credited to customer account (${paymentReference}).`,
+      message: fundingCheck.ok
+        ? `Application ${existing.referenceNumber} approved for $${finalApprovedAmount.toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+          })}. Use Disburse & Mark Paid to credit the customer's account.`
+        : `Application ${existing.referenceNumber} approved for $${finalApprovedAmount.toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+          })}. Disbursement is held because authorized grant funding is not yet verified/available.`,
     };
   });
-
-  if ('abortedForConflict' in txOutcome && txOutcome.abortedForConflict) {
-    throw makeGrantError(txOutcome.conflictReason, 409, 'ACCOUNT_RECONCILIATION_REQUIRED');
-  }
 
   if (lifecycleNotifyContext) {
     const nc = lifecycleNotifyContext as {
@@ -2621,6 +3128,26 @@ export async function reviewGrantApplication(
         deps,
         'GrantApproved'
       );
+      await dispatchGrantSupportMessage(
+        {
+          id: `msg_grant_approved_${nc.txId}`,
+          userId: nc.userId,
+          message: buildGrantApprovedSupportMessage({
+            recipientName: nc.recipientName,
+            referenceNumber: nc.referenceNumber,
+            approvedAmount: nc.amount,
+            requestedAmount: nc.requestedAmount,
+            currency: 'USD',
+          }),
+          timestamp: nowIso,
+          eventType: 'GRANT_APPROVED',
+          referenceId: nc.referenceNumber,
+          grantId: nc.txId,
+          userAccountNumber: nc.accountNumber,
+        },
+        deps,
+        'GrantApproved'
+      );
     } else if (nc.event === 'PAID' && txOutcome.creditedNow && nc.paymentReference) {
       await dispatchGrantLifecycleNotification(
         {
@@ -2658,6 +3185,28 @@ export async function reviewGrantApplication(
             referenceNumber: nc.paymentReference,
             date: nowIso,
           },
+        },
+        deps,
+        'GrantDisbursement'
+      );
+      await dispatchGrantSupportMessage(
+        {
+          id: `msg_grant_disbursed_${nc.txId}`,
+          userId: nc.userId,
+          message: buildGrantDisbursedSupportMessage({
+            recipientName: nc.recipientName,
+            referenceNumber: nc.referenceNumber,
+            amount: nc.amount,
+            requestedAmount: nc.requestedAmount,
+            paymentReference: nc.paymentReference,
+            destinationLabel: 'your MONVERA Checking Account',
+            currency: 'USD',
+          }),
+          timestamp: nowIso,
+          eventType: 'GRANT_DISBURSEMENT',
+          referenceId: nc.paymentReference,
+          grantId: nc.txId,
+          userAccountNumber: nc.accountNumber,
         },
         deps,
         'GrantDisbursement'
@@ -2817,7 +3366,18 @@ export async function updateGrantPaymentStatus(
       };
 
       transaction.set(grantRef, updated, { merge: true });
-      transaction.set(lockRef, { status: 'PAYMENT_PROCESSING', active: true, updatedAt: nowIso }, { merge: true });
+      transaction.set(
+        lockRef,
+        {
+          status: 'PAYMENT_PROCESSING',
+          active: true,
+          hasApprovedGrant: true,
+          approvedGrantId: existing.id,
+          approvedReferenceNumber: existing.referenceNumber,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
       writeCentralAdminAuditEntriesInTransaction(transaction, fs, {
         grantId: existing.id,
         grantReferenceNumber: existing.referenceNumber,
@@ -2867,30 +3427,55 @@ export async function updateGrantPaymentStatus(
       );
     }
 
-    const approvedAmount = roundUsd(Number(existing.approvedAmount ?? 0));
-    if (
-      !Number.isFinite(approvedAmount) ||
-      approvedAmount < MONVERA_GRANT_PROGRAMME_CONFIG.minAmountUsd ||
-      approvedAmount > MONVERA_GRANT_PROGRAMME_CONFIG.maxAmountUsd ||
-      approvedAmount > existing.requestedAmount
-    ) {
-      throw makeGrantError('Application does not have a valid approved grant amount.', 400, 'INVALID_APPROVED_AMOUNT');
+    if (!existing.userId || typeof existing.userId !== 'string' || !existing.userId.trim()) {
+      throw makeGrantError(
+        'Application is missing a valid customer account owner UID.',
+        400,
+        'INVALID_BENEFICIARY'
+      );
     }
 
     const deterministicTxId = `tx_grant_${existing.id}`;
     const paymentReference = `MV-GRNT-PAY-${existing.referenceNumber}`;
     const ledgerId = `gle_${existing.id}`;
+    const reserveDisbId = `grl_disb_${existing.id}`;
+
+    // Fast-path: already disbursed & marked PAID returns idempotent duplicate immediately
+    if (currentStatus === 'PAID' && (existing.credited || existing.creditedTransactionId)) {
+      return {
+        record: existing,
+        creditedNow: false,
+        isDuplicateCredit: true,
+        message: `Application ${existing.referenceNumber} is already Paid (${existing.paymentReference || paymentReference}).`,
+      };
+    }
+
+    const requestedAmount = roundUsd(Number(existing.requestedAmount ?? 0));
+    const approvedAmount = roundUsd(Number(existing.approvedAmount ?? 0));
+    if (
+      !Number.isFinite(requestedAmount) ||
+      requestedAmount <= 0 ||
+      !Number.isFinite(approvedAmount) ||
+      approvedAmount < MONVERA_GRANT_PROGRAMME_CONFIG.minAmountUsd ||
+      approvedAmount > MONVERA_GRANT_PROGRAMME_CONFIG.maxAmountUsd ||
+      approvedAmount > requestedAmount
+    ) {
+      throw makeGrantError('Application does not have a valid approved grant amount.', 400, 'INVALID_APPROVED_AMOUNT');
+    }
 
     const userRef = fs.collection('users').doc(existing.userId);
     const accRef = fs.collection('accounts').doc(existing.userId);
     const txRef = fs.collection('transactions').doc(deterministicTxId);
     const ledgerRef = fs.collection(GRANT_LEDGER_COLLECTION).doc(ledgerId);
+    const reserveDisbRef = fs.collection(GRANT_RESERVE_LEDGER_COLLECTION).doc(reserveDisbId);
 
-    const [reserveSnap, userSnap, accSnap, txSnap] = await Promise.all([
+    const [reserveSnap, userSnap, accSnap, txSnap, ledgerSnap, reserveDisbSnap] = await Promise.all([
       transaction.get(reserveRef),
       transaction.get(userRef),
       transaction.get(accRef),
       transaction.get(txRef),
+      transaction.get(ledgerRef),
+      transaction.get(reserveDisbRef),
     ]);
 
     const userData = userSnap.exists ? (userSnap.data() || {}) : {};
@@ -2902,11 +3487,16 @@ export async function updateGrantPaymentStatus(
     const uidAccData = accSnap.exists ? accSnap.data()! : null;
 
     const accAlreadyCredited =
-      accSnap.exists &&
-      Array.isArray(uidAccData?.creditedGrants) &&
-      uidAccData!.creditedGrants.includes(existing.id);
+      accSnap.exists && hasCreditedGrantEntry(uidAccData?.creditedGrants, existing.id);
 
-    if (existing.credited || existing.creditedTransactionId || accAlreadyCredited || txSnap.exists) {
+    if (
+      existing.credited ||
+      existing.creditedTransactionId ||
+      accAlreadyCredited ||
+      txSnap.exists ||
+      ledgerSnap.exists ||
+      reserveDisbSnap.exists
+    ) {
       if (currentStatus !== 'PAID') {
         const reconciled: StoredGrantApplicationRecord = {
           ...existing,
@@ -2994,6 +3584,7 @@ export async function updateGrantPaymentStatus(
             loanBalance: 0,
             accounts: buildDefaultAccounts(existing.userId, 0, 0, effectivePan),
           };
+    assertFiniteBalanceMetrics(baseMetrics);
 
     const newChecking = roundUsd(baseMetrics.checkingBalance + approvedAmount);
     const newAvailable = roundUsd(baseMetrics.availableBalance + approvedAmount);
@@ -3012,16 +3603,11 @@ export async function updateGrantPaymentStatus(
             : a
         )
       : [
-          ...buildDefaultAccounts(existing.userId, newChecking, baseMetrics.savingsBalance, resolvedPan).slice(0, 1),
+          ...buildDefaultAccounts(existing.userId, newChecking, baseMetrics.savingsBalance, effectivePan).slice(0, 1),
           ...baseMetrics.accounts,
         ];
 
-    const existingCreditedGrants: string[] = Array.isArray(uidAccData?.creditedGrants)
-      ? [...uidAccData!.creditedGrants]
-      : [];
-    if (!existingCreditedGrants.includes(existing.id)) {
-      existingCreditedGrants.push(existing.id);
-    }
+    const updatedCreditedGrants = appendCreditedGrantEntry(uidAccData?.creditedGrants, existing.id);
 
     const creditTransaction: Transaction = {
       id: deterministicTxId,
@@ -3037,7 +3623,7 @@ export async function updateGrantPaymentStatus(
       senderAccountNumber: 'MVB-GRANT-001',
       recipientUserId: existing.userId,
       recipientName: existing.fullLegalName,
-      recipientAccountNumber: resolvedPan,
+      recipientAccountNumber: effectivePan,
       fee: 0,
       description: `Monvera Christmas & New Year Grant Disbursement (${existing.referenceNumber})`,
       category: 'Rewards',
@@ -3076,9 +3662,9 @@ export async function updateGrantPaymentStatus(
               recipientName: existing.fullLegalName,
               referenceNumber: existing.referenceNumber,
               amount: approvedAmount,
-              requestedAmount: existing.requestedAmount,
+              requestedAmount,
               paymentReference,
-              destinationLabel: formatSafeOutboxAccountLabel(resolvedPan, 'Checking'),
+              destinationLabel: formatSafeOutboxAccountLabel(effectivePan, 'Checking'),
               currency: existing.currency || 'USD',
             }),
             description: `Monvera Grant Disbursement (${existing.referenceNumber})`,
@@ -3088,7 +3674,7 @@ export async function updateGrantPaymentStatus(
             currency: existing.currency || 'USD',
             senderName: 'Monvera Grant Treasury',
             recipientName: existing.fullLegalName,
-            accountMasked: formatSafeOutboxAccountLabel(resolvedPan, 'Checking'),
+            accountMasked: formatSafeOutboxAccountLabel(effectivePan, 'Checking'),
           },
         },
       ]);
@@ -3099,6 +3685,9 @@ export async function updateGrantPaymentStatus(
       );
     }
 
+    const rawPrevTotalDisbursed = Number(reserveData?.totalDisbursed ?? 0);
+    const safePrevTotalDisbursed =
+      Number.isFinite(rawPrevTotalDisbursed) && rawPrevTotalDisbursed > 0 ? rawPrevTotalDisbursed : 0;
     const newReserveBalance = roundUsd(fundingCheck.availableBalance - approvedAmount);
     const paidAuditEntries: GrantAuditEntry[] = [
       {
@@ -3144,14 +3733,13 @@ export async function updateGrantPaymentStatus(
       reserveRef,
       {
         availableBalance: newReserveBalance,
-        totalDisbursed: roundUsd(Number(reserveData?.totalDisbursed ?? 0) + approvedAmount),
+        totalDisbursed: roundUsd(safePrevTotalDisbursed + approvedAmount),
         updatedAt: nowIso,
       },
       { merge: true }
     );
-    const reserveDisbRef = fs.collection(GRANT_RESERVE_LEDGER_COLLECTION).doc(`grl_disb_${existing.id}`);
     transaction.set(reserveDisbRef, {
-      id: `grl_disb_${existing.id}`,
+      id: reserveDisbId,
       reserveId: DEFAULT_GRANT_RESERVE_ID,
       action: 'RESERVE_DISBURSEMENT',
       amount: roundUsd(-approvedAmount),
@@ -3170,7 +3758,7 @@ export async function updateGrantPaymentStatus(
       accRef,
       {
         userId: existing.userId,
-        permanentAccountNumber: resolvedPan,
+        permanentAccountNumber: effectivePan,
         checkingBalance: newChecking,
         savingsBalance: baseMetrics.savingsBalance,
         investedBalance: baseMetrics.investedBalance,
@@ -3180,7 +3768,7 @@ export async function updateGrantPaymentStatus(
         pendingBalance: baseMetrics.pendingBalance,
         loanBalance: baseMetrics.loanBalance ?? 0,
         accounts: updatedAccounts,
-        creditedGrants: existingCreditedGrants,
+        creditedGrants: updatedCreditedGrants,
         ...migrationRes.uidMigrationFields,
         updatedAt: nowIso,
       },
@@ -3213,6 +3801,9 @@ export async function updateGrantPaymentStatus(
       {
         userId: existing.userId,
         active: false,
+        hasApprovedGrant: true,
+        approvedGrantId: existing.id,
+        approvedReferenceNumber: existing.referenceNumber,
         hasPaidGrant: true,
         lastGrantId: existing.id,
         status: 'PAID',
@@ -3226,7 +3817,7 @@ export async function updateGrantPaymentStatus(
       grantReferenceNumber: existing.referenceNumber,
       programmeId: existing.programmeId,
       targetUserId: existing.userId,
-      targetAccountNumber: resolvedPan,
+      targetAccountNumber: effectivePan,
       adminUid,
       adminEmail,
       amount: approvedAmount,
@@ -3249,11 +3840,11 @@ export async function updateGrantPaymentStatus(
       txId: deterministicTxId,
       userId: existing.userId,
       amount: approvedAmount,
-      requestedAmount: existing.requestedAmount,
+      requestedAmount,
       referenceNumber: existing.referenceNumber,
       paymentReference,
       recipientName: existing.fullLegalName,
-      accountNumber: resolvedPan,
+      accountNumber: effectivePan,
     };
 
     return {
@@ -3355,6 +3946,28 @@ export async function updateGrantPaymentStatus(
             referenceNumber: pc.paymentReference,
             date: nowIso,
           },
+        },
+        deps,
+        'GrantDisbursement'
+      );
+      await dispatchGrantSupportMessage(
+        {
+          id: `msg_grant_disbursed_${pc.txId}`,
+          userId: pc.userId,
+          message: buildGrantDisbursedSupportMessage({
+            recipientName: pc.recipientName,
+            referenceNumber: pc.referenceNumber,
+            amount: pc.amount,
+            requestedAmount: pc.requestedAmount,
+            paymentReference: pc.paymentReference,
+            destinationLabel: 'your MONVERA Checking Account',
+            currency: 'USD',
+          }),
+          timestamp: nowIso,
+          eventType: 'GRANT_DISBURSEMENT',
+          referenceId: pc.paymentReference,
+          grantId: pc.txId,
+          userAccountNumber: pc.accountNumber,
         },
         deps,
         'GrantDisbursement'

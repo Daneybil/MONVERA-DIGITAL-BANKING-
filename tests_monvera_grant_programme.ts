@@ -341,11 +341,21 @@ async function runGrantTestSuite() {
       { authenticatedUid: 'cust_paid_dup', payload: buildPayload({ requestedAmount: 5000 }) },
       paidDeps
     );
-    await reviewGrantApplication(
+    const approvedFirst = await reviewGrantApplication(
       {
         grantId: first.id,
         adminUid: 'admin_1',
         payload: { decision: 'APPROVE', approvedAmount: 5000 },
+      },
+      paidDeps
+    );
+    assert.equal(approvedFirst.creditedNow, false);
+    assert.equal(approvedFirst.application.status, 'APPROVED');
+    await updateGrantPaymentStatus(
+      {
+        grantId: first.id,
+        adminUid: 'admin_1',
+        payload: { paymentStatus: 'PAID' },
       },
       paidDeps
     );
@@ -626,11 +636,16 @@ async function runGrantTestSuite() {
       { authenticatedUid: 'cust_commit_fail', payload: buildPayload({ requestedAmount: 100000 }) },
       failDeps
     );
+    const approvedFail = await reviewGrantApplication(
+      { grantId: appFail.id, adminUid: 'admin_1', payload: { decision: 'APPROVE', approvedAmount: 100000 } },
+      failDeps
+    );
+    assert.equal(approvedFail.creditedNow, false);
     fsFail._setFailNextCommit(true);
     await assert.rejects(
       () =>
-        reviewGrantApplication(
-          { grantId: appFail.id, adminUid: 'admin_1', payload: { decision: 'APPROVE', approvedAmount: 100000 } },
+        updateGrantPaymentStatus(
+          { grantId: appFail.id, adminUid: 'admin_1', payload: { paymentStatus: 'PAID' } },
           failDeps
         ),
       /SIMULATED_TRANSACTION_COMMIT_FAILURE/
@@ -655,10 +670,15 @@ async function runGrantTestSuite() {
       { authenticatedUid: 'cust_conflict', payload: buildPayload({ requestedAmount: 10000 }) },
       conflictDeps
     );
+    const approvedConflict = await reviewGrantApplication(
+      { grantId: appConflict.id, adminUid: 'admin_1', payload: { decision: 'APPROVE', approvedAmount: 10000 } },
+      conflictDeps
+    );
+    assert.equal(approvedConflict.creditedNow, false);
     await assert.rejects(
       () =>
-        reviewGrantApplication(
-          { grantId: appConflict.id, adminUid: 'admin_1', payload: { decision: 'APPROVE', approvedAmount: 10000 } },
+        updateGrantPaymentStatus(
+          { grantId: appConflict.id, adminUid: 'admin_1', payload: { paymentStatus: 'PAID' } },
           conflictDeps
         ),
       (err: any) => err.statusCode === 409 && err.errorCode === 'ACCOUNT_RECONCILIATION_REQUIRED'

@@ -170,6 +170,16 @@ export interface GrantAdminSummaryCounts {
   paid: number;
 }
 
+export type GrantAdminSummaryScope = 'COMPLETE' | 'PAGE_ONLY';
+
+/**
+ * Conservatively normalizes summaryScope from API responses.
+ * Never treats missing, null, or unrecognized values as COMPLETE.
+ */
+export function normalizeGrantAdminSummaryScope(raw: unknown): GrantAdminSummaryScope {
+  return raw === 'COMPLETE' ? 'COMPLETE' : 'PAGE_ONLY';
+}
+
 export interface CreateGrantApplicationPayload {
   fullLegalName: string;
   country: string;
@@ -196,4 +206,22 @@ export interface AdminGrantReviewPayload {
 export interface AdminGrantPaymentStatusPayload {
   paymentStatus: 'PAYMENT_PROCESSING' | 'PAID';
   reviewNotes?: string;
+}
+
+export type GrantEligibilityReasonCode =
+  | 'ELIGIBLE'
+  | 'ELIGIBLE_AFTER_REJECTION'
+  | 'ACTIVE_APPLICATION'
+  | 'ALREADY_APPROVED'
+  | 'ALREADY_PAID';
+
+export interface GrantEligibilityStatus {
+  canApply: boolean;
+  reasonCode: GrantEligibilityReasonCode;
+  permanentlyIneligible: boolean;
+  message: string | null;
+  blockingApplicationId: string | null;
+  blockingReferenceNumber: string | null;
+  rejectedCount: number;
+  unclassifiedRecordIds: string[];
 }

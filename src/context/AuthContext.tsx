@@ -1902,6 +1902,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             }
 
             if (isMounted) {
+              firestoreSync.clearSupportChatCache({ keepUserId: firebaseUser.uid });
               setCurrentUser(resolvedUser);
               cacheUserInDirectory(resolvedUser);
 
@@ -1966,6 +1967,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         lastLiveBalanceConfirmedRef.current = null;
         lastBalanceErrorCategoryRef.current = 'OK';
         if (isMounted) {
+          firestoreSync.clearSupportChatCache();
           setCurrentUser(null);
           setBalanceMetrics(null);
           setIsBalanceCached(false);
@@ -2327,8 +2329,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           } else {
             return {
               success: false,
-              errorCode: adminAuthRes.errorCode || 'EMAIL_NOT_ADMIN',
-              error: adminAuthRes.error || 'This email address is not recognized as an authorized administrator.',
+              errorCode: adminAuthRes.errorCode || 'INVALID_CREDENTIALS',
+              error: adminAuthRes.error || 'Invalid administrator email or password.',
             };
           }
         } catch (adminErr: any) {
@@ -2421,13 +2423,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const res = await api.adminLogin(cleanEmail, cleanPassword);
 
       if (!res.success || !res.customToken) {
-        const defaultMsg = res.isAdminAttempt
-          ? 'Invalid administrator email or password.'
-          : 'Email address is not recognized as an authorized administrator in server configuration.';
         return {
           success: false,
-          errorCode: res.errorCode || (res.isAdminAttempt ? 'INVALID_CREDENTIALS' : 'EMAIL_NOT_ADMIN'),
-          error: res.error || defaultMsg,
+          errorCode: res.errorCode || 'INVALID_CREDENTIALS',
+          error: res.error || 'Invalid administrator email or password.',
         };
       }
 
@@ -2741,6 +2740,8 @@ const unenrollTotpMfa = async (): Promise<{
     } catch (err) {
       console.error('[Auth SignOut Error]', err);
     }
+    const signingOutUid = currentUser?.id;
+    firestoreSync.clearSupportChatCache(signingOutUid ? { userId: signingOutUid } : undefined);
     clearAdminSessionToken();
     clearPendingNotificationNavTarget();
     clearIntendedGrantView();

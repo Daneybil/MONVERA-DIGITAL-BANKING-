@@ -30,7 +30,7 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "stripe": "^22.6.2",
-    "vite": "^6.2.3",
+    "vite": "6.4.6",
     "vite-plugin-pwa": "^2.0.0",
     "workbox-core": "^7.4.1",
     "workbox-precaching": "^7.4.1",
@@ -48,6 +48,33 @@
     "tailwindcss": "^4.1.14",
     "tsx": "^4.21.0",
     "typescript": "~5.8.2",
-    "vite": "^6.2.3"
+    "vite": "6.4.6"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.2",
+    "ws": "^8.23.4",
+    "websocket-driver": "^0.8.3",
+    "fast-xml-parser": "^5.12.2",
+    "jsonwebtoken": {
+      "semver": "^7.8.6"
+    },
+    "@babel/core": {
+      "semver": "^6.3.2"
+    },
+    "@babel/helper-compilation-targets": {
+      "semver": "^6.3.2"
+    },
+    "@babel/preset-env": {
+      "semver": "^6.3.2"
+    },
+    "@babel/helper-create-regexp-features-plugin": {
+      "semver": "^6.3.2"
+    },
+    "@babel/helper-create-class-features-plugin": {
+      "semver": "^6.3.2"
+    },
+    "babel-plugin-polyfill-corejs2": {
+      "semver": "^6.3.2"
+    }
   }
 }

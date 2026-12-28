@@ -916,8 +916,23 @@ export async function settleExhaustedOutboxRecord(
   });
 }
 
-export function supportsMessageTemplateForDispatchType(dispatchType: DispatchEventType): boolean {
-  return dispatchType === 'MONEY_RECEIVED' || dispatchType === 'MONEY_SENT' || dispatchType === 'SECURITY';
+export function supportsMessageTemplateForDispatchType(
+  dispatchType: DispatchEventType,
+  eventKey?: string
+): boolean {
+  if (
+    dispatchType === 'SYSTEM' &&
+    typeof eventKey === 'string' &&
+    eventKey.startsWith('admin_test_outbox:')
+  ) {
+    return false;
+  }
+  return (
+    dispatchType === 'MONEY_RECEIVED' ||
+    dispatchType === 'MONEY_SENT' ||
+    dispatchType === 'SECURITY' ||
+    dispatchType === 'SYSTEM'
+  );
 }
 
 /**
@@ -927,7 +942,7 @@ export function supportsMessageTemplateForDispatchType(dispatchType: DispatchEve
  * NO_ACTIVE_TOKENS remains retryable while the outbox record itself is retryable (bounded by maxAttempts)
  * so temporarily unregistered/rotating customer device tokens recover cleanly once registered.
  */
-export function getUnfinishedOutboxChannels(record: Pick<NotificationOutboxRecord, 'pushStatus' | 'smsStatus' | 'emailStatus' | 'dispatchType'>): {
+export function getUnfinishedOutboxChannels(record: Pick<NotificationOutboxRecord, 'pushStatus' | 'smsStatus' | 'emailStatus' | 'dispatchType'> & { eventKey?: string }): {
   push: boolean;
   sms: boolean;
   email: boolean;
@@ -942,7 +957,7 @@ export function getUnfinishedOutboxChannels(record: Pick<NotificationOutboxRecor
     'DISABLED_BY_USER',
     'FAILED_PERMANENT',
   ]);
-  const hasMsgTemplate = supportsMessageTemplateForDispatchType(record.dispatchType);
+  const hasMsgTemplate = supportsMessageTemplateForDispatchType(record.dispatchType, record.eventKey);
 
   return {
     push: !pushTerminal.has(record.pushStatus),
@@ -1111,23 +1126,36 @@ export function evaluateOutboxAttemptOutcome(params: {
     }
   }
 
-  const supportsMsgTemplate = supportsMessageTemplateForDispatchType(outboxRecord.dispatchType);
+  const supportsMsgTemplate = supportsMessageTemplateForDispatchType(
+    outboxRecord.dispatchType,
+    outboxRecord.eventKey
+  );
   const smsConfigRequired = Boolean(channelPolicy?.requireConfiguredSms) && supportsMsgTemplate;
   const emailConfigRequired = Boolean(channelPolicy?.requireConfiguredEmail) && supportsMsgTemplate;
 
   const maxAttemptsReached = outboxRecord.attemptCount >= outboxRecord.maxAttempts;
 
+  const anyChannelDelivered =
+    nextPushStatus === 'SENT' ||
+    nextSmsStatus === 'SENT' ||
+    nextEmailStatus === 'SENT';
+
+  const optionalPushUnconfiguredWithOtherDelivery =
+    nextPushStatus === 'UNCONFIGURED_PROVIDER' &&
+    (nextSmsStatus === 'SENT' || nextEmailStatus === 'SENT');
+
   const pushDone =
     nextPushStatus === 'SENT' ||
     nextPushStatus === 'DISABLED_BY_USER' ||
-    (nextPushStatus === 'NO_ACTIVE_TOKENS' && maxAttemptsReached);
+    (nextPushStatus === 'NO_ACTIVE_TOKENS' && maxAttemptsReached) ||
+    optionalPushUnconfiguredWithOtherDelivery;
 
   const hasRetryableChannel =
     Boolean(persistenceError) ||
     nextPushStatus === 'PENDING' ||
     nextPushStatus === 'FAILED_RETRYABLE' ||
     nextPushStatus === 'PARTIAL' ||
-    nextPushStatus === 'UNCONFIGURED_PROVIDER' ||
+    (nextPushStatus === 'UNCONFIGURED_PROVIDER' && !optionalPushUnconfiguredWithOtherDelivery) ||
     (nextPushStatus === 'NO_ACTIVE_TOKENS' && !maxAttemptsReached) ||
     nextSmsStatus === 'PENDING' ||
     nextSmsStatus === 'FAILED_RETRYABLE' ||
@@ -1146,7 +1174,12 @@ export function evaluateOutboxAttemptOutcome(params: {
     nextSmsStatus === 'FAILED_PERMANENT' ||
     nextEmailStatus === 'FAILED_PERMANENT';
 
-  if (!hasRetryableChannel && (pushDone || nextPushStatus === 'FAILED_PERMANENT')) {
+  const unconfiguredOnlyNoDelivery =
+    !anyChannelDelivered &&
+    nextPushStatus === 'DISABLED_BY_USER' &&
+    hasMissingConfig;
+
+  if (!hasRetryableChannel && !unconfiguredOnlyNoDelivery && (pushDone || nextPushStatus === 'FAILED_PERMANENT')) {
     if (nextPushStatus === 'FAILED_PERMANENT' && nextSmsStatus !== 'SENT' && nextEmailStatus !== 'SENT') {
       return {
         action: 'TRANSITION',
