@@ -1117,7 +1117,7 @@ export function evaluateOutboxAttemptOutcome(params: {
       nextEmailStatus = 'DISABLED_BY_USER';
     } else if (rawEmailStatus === 'DUPLICATE_IGNORED') {
       nextEmailStatus = persistentLog?.emailStatus === 'SENT' ? 'SENT' : 'FAILED_RETRYABLE';
-    } else if (rawEmailStatus === 'INVALID_EMAIL') {
+    } else if (rawEmailStatus === 'INVALID_EMAIL' || rawEmailStatus === 'SUPPRESSED') {
       nextEmailStatus = 'FAILED_PERMANENT';
     } else if (rawEmailStatus === 'UNCONFIGURED_PROVIDER') {
       nextEmailStatus = 'UNCONFIGURED_PROVIDER';

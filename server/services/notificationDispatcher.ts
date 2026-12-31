@@ -13,6 +13,7 @@ import {
 } from '../firebaseAdmin';
 import { smsService, SmsDispatchResult } from './smsService';
 import { emailService, EmailDispatchResult } from './emailService';
+import { recordEmailMessageIndex } from './emailSuppressionService';
 import { persistCustomerNotification, maskAccountNumber } from './notificationStore';
 import type { BalanceMetrics, Transaction } from '../../src/types';
 
@@ -1181,6 +1182,8 @@ export class ServerNotificationDispatcher {
       emailStatus?: string;
       smsError?: string;
       emailError?: string;
+      emailMessageId?: string;
+      emailProvider?: string;
     },
     options?: {
       outboxContext?: OutboxDispatchOwnershipContext;
@@ -1273,6 +1276,12 @@ export class ServerNotificationDispatcher {
           if (updates.emailError) {
             patch.emailLastError = updates.emailError;
           }
+        }
+        if (updates.emailMessageId) {
+          patch.emailMessageId = updates.emailMessageId;
+        }
+        if (updates.emailProvider) {
+          patch.emailProvider = updates.emailProvider;
         }
 
         tx.set(logRef, patch, { merge: true });
@@ -1632,11 +1641,22 @@ export class ServerNotificationDispatcher {
         nextEmailChannelStatus = 'SENT';
       }
     } else if (emailKnownTerminal) {
-      emailResult = {
-        success: true,
-        delivered: false,
-        status: knownOrLiveEmailStatus === 'FAILED_PERMANENT' ? 'INVALID_EMAIL' : 'DISABLED_BY_USER',
-      };
+      const wasSuppressed =
+        knownOrLiveEmailStatus === 'FAILED_PERMANENT' &&
+        persistedLog?.emailLastError === 'SUPPRESSED_RECIPIENT';
+      emailResult = wasSuppressed
+        ? {
+            success: true,
+            delivered: false,
+            status: 'SUPPRESSED',
+            error: 'SUPPRESSED_RECIPIENT',
+            provider: 'suppression',
+          }
+        : {
+            success: true,
+            delivered: false,
+            status: knownOrLiveEmailStatus === 'FAILED_PERMANENT' ? 'INVALID_EMAIL' : 'DISABLED_BY_USER',
+          };
     } else if (channelSelection?.email === false) {
       emailResult = {
         success: true,
@@ -1707,15 +1727,35 @@ export class ServerNotificationDispatcher {
         });
       }
 
+      let emailErrorForLog = emailResult.error;
       if (emailResult.delivered && emailResult.status === 'SENT') {
         this.rememberInMemory(emailMemKey);
         nextEmailChannelStatus = 'SENT';
+        if (emailResult.messageId && emailResult.provider) {
+          await recordEmailMessageIndex(
+            {
+              provider: emailResult.provider,
+              messageId: emailResult.messageId,
+              dispatchLogId: computeDispatchLogId(event.userId, dispatchKey),
+              userId: event.userId,
+              eventKey: event.eventKey,
+              referenceNumber: event.referenceNumber,
+            },
+            fs
+          );
+        }
+      } else if (emailResult.status === 'SUPPRESSED') {
+        nextEmailChannelStatus = 'FAILED_PERMANENT';
+        emailErrorForLog = 'SUPPRESSED_RECIPIENT';
       } else if (emailResult.status === 'INVALID_EMAIL') {
         nextEmailChannelStatus = 'FAILED_PERMANENT';
       } else if (emailResult.status === 'UNCONFIGURED_PROVIDER') {
         nextEmailChannelStatus = 'UNCONFIGURED_PROVIDER';
       } else if (emailResult.status === 'FAILED') {
         nextEmailChannelStatus = 'FAILED_RETRYABLE';
+      }
+      if (emailErrorForLog !== emailResult.error) {
+        emailResult = { ...emailResult, error: emailErrorForLog };
       }
     }
 
@@ -1731,6 +1771,8 @@ export class ServerNotificationDispatcher {
           emailStatus: nextEmailChannelStatus,
           smsError: smsResult.error,
           emailError: emailResult.error,
+          emailMessageId: emailResult.messageId,
+          emailProvider: emailResult.provider,
         },
         { outboxContext: outboxCtx, requirePersistentTracking }
       );

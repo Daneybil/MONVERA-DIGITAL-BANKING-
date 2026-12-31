@@ -87,6 +87,7 @@ import {
 } from './server/firestoreTransactions';
 import { evaluateAndProcessWelcomeReward, getAllWelcomeRewardsAdmin } from './server/welcomeRewardService';
 import { createGrantRouter } from './server/grantRoutes';
+import { createSesWebhookRouter, sesSnsTextBodyParser } from './server/sesWebhookRoutes';
 import {
   createCorsMiddleware,
   securityHeadersMiddleware,
@@ -110,6 +111,10 @@ app.use(createCorsMiddleware());
 app.use('/api/kyc/submit', express.json({ limit: '25mb' }));
 app.use('/api/support/messages', express.json({ limit: '10mb' }));
 app.use('/api/auth/update-avatar', express.json({ limit: '5mb' }));
+
+// Amazon SNS webhook endpoint (must parse text/plain JSON BEFORE global express.json())
+app.use('/api/webhooks/ses-sns', sesSnsTextBodyParser);
+app.use('/api/webhooks', createSesWebhookRouter());
 
 // Global bounded JSON body limit for standard banking API routes (preserves rawBody for webhook HMAC checks)
 app.use(

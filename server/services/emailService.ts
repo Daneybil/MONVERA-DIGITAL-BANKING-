@@ -1,5 +1,7 @@
 // Monvera Digital Banking — Server-Side Transactional Email Service
 // Supports Resend, SendGrid, and standard transactional email providers
+import { checkEmailSuppression, type SuppressionServiceOptions } from './emailSuppressionService';
+import { sendEmailViaSes, type SesClientLike } from './sesClient';
 
 export interface EmailDispatchParams {
   to: string;
@@ -21,7 +23,7 @@ export interface EmailDispatchParams {
 export interface EmailDispatchResult {
   success: boolean;
   delivered: boolean;
-  status: 'SENT' | 'UNCONFIGURED_PROVIDER' | 'FAILED' | 'INVALID_EMAIL' | 'DUPLICATE_IGNORED' | 'DISABLED_BY_USER' | 'LEASE_LOST' | 'SKIPPED';
+  status: 'SENT' | 'UNCONFIGURED_PROVIDER' | 'FAILED' | 'INVALID_EMAIL' | 'DUPLICATE_IGNORED' | 'DISABLED_BY_USER' | 'LEASE_LOST' | 'SKIPPED' | 'SUPPRESSED';
   messageId?: string;
   provider?: string;
   error?: string;
@@ -305,7 +307,13 @@ MONVERA Digital Banking | Premier Private Wealth & Treasury
   /**
    * Dispatch transactional email with deduplication and fail-safe behavior
    */
-  public async sendTransactionalEmail(params: EmailDispatchParams): Promise<EmailDispatchResult> {
+  public async sendTransactionalEmail(
+    params: EmailDispatchParams,
+    options?: {
+      suppressionOptions?: SuppressionServiceOptions;
+      sesClientOverride?: SesClientLike;
+    }
+  ): Promise<EmailDispatchResult> {
     if (process.env.DISABLE_OUTBOUND_NOTIFICATIONS === 'true') {
       return {
         success: true,
@@ -328,8 +336,30 @@ MONVERA Digital Banking | Premier Private Wealth & Treasury
       return { success: true, delivered: false, status: 'INVALID_EMAIL', error: 'Invalid recipient email' };
     }
 
+    // Universal pre-send suppression check executed before ANY provider (SES, Resend, or SendGrid)
+    const suppression = await checkEmailSuppression(params.to, options?.suppressionOptions);
+    if (suppression.status === 'UNAVAILABLE') {
+      return {
+        success: true,
+        delivered: false,
+        status: 'FAILED',
+        error: suppression.error,
+        provider: 'suppression',
+      };
+    }
+    if (suppression.suppressed) {
+      console.log('[Email Service] Suppressed recipient skipped prior to provider dispatch.');
+      return {
+        success: true,
+        delivered: false,
+        status: 'SUPPRESSED',
+        provider: 'suppression',
+      };
+    }
+
     const { subject, html, text } = this.buildEmailContent(params);
 
+    const explicitProvider = String(process.env.EMAIL_PROVIDER || '').trim().toLowerCase();
     const resendKey = process.env.RESEND_API_KEY;
     const sendgridKey = process.env.SENDGRID_API_KEY;
     const fromAddress = process.env.EMAIL_FROM || 'Monvera Digital Bank <notifications@monvera.com>';
@@ -339,7 +369,23 @@ MONVERA Digital Banking | Premier Private Wealth & Treasury
         : undefined;
 
     try {
-      if (resendKey) {
+      if (explicitProvider === 'ses') {
+        // Explicit opt-in Amazon SES v2 dispatch (no automatic fallback to other providers)
+        const sesResult = await sendEmailViaSes({
+          from: fromAddress,
+          to: params.to,
+          subject,
+          html,
+          text,
+          clientOverride: options?.sesClientOverride,
+        });
+        if (sesResult.delivered && sesResult.status === 'SENT' && dedupeIdentity) {
+          this.sentCache.add(dedupeKey);
+        }
+        return sesResult;
+      }
+
+      if ((explicitProvider === 'resend' || !explicitProvider) && resendKey) {
         // Send via Resend REST API
         const res = await fetch('https://api.resend.com/emails', {
           method: 'POST',
@@ -367,7 +413,7 @@ MONVERA Digital Banking | Premier Private Wealth & Treasury
           console.error(`[Email Service] Resend API error: ${errText}`);
           return { success: true, delivered: false, status: 'FAILED', error: errText, provider: 'resend' };
         }
-      } else if (sendgridKey) {
+      } else if ((explicitProvider === 'sendgrid' || !explicitProvider) && sendgridKey) {
         // Send via SendGrid v3 API
         const res = await fetch('https://api.sendgrid.com/v3/mail/send', {
           method: 'POST',
