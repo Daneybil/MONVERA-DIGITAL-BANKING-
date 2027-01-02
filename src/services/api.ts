@@ -1098,6 +1098,20 @@ export const api = {
     return parseJsonResponse(res, { success: false, error: 'Failed to reset password.' });
   },
 
+  async requestPasswordReset(data: {
+    email: string;
+  }): Promise<{ success: boolean; error?: string; message?: string }> {
+    const res = await fetch('/api/auth/request-password-reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    return parseJsonResponse(res, {
+      success: false,
+      error: 'Unable to send password reset email right now. Please try again later.',
+    });
+  },
+
   async updateAvatar(data: {
     userId: string;
     avatarUrl: string;

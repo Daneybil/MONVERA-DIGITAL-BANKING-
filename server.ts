@@ -88,6 +88,7 @@ import {
 import { evaluateAndProcessWelcomeReward, getAllWelcomeRewardsAdmin } from './server/welcomeRewardService';
 import { createGrantRouter } from './server/grantRoutes';
 import { createSesWebhookRouter, sesSnsTextBodyParser } from './server/sesWebhookRoutes';
+import { handlePasswordResetRequest } from './server/services/passwordResetEmailService';
 import {
   createCorsMiddleware,
   securityHeadersMiddleware,
@@ -817,6 +818,11 @@ export async function handleResetPassword(
 
 app.post('/api/auth/reset-password', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) =>
   handleResetPassword(req, res)
+);
+
+// Public Branded Password Reset Email Endpoint (Firebase Admin SDK + SES, rate-limited & enumeration-safe)
+app.post('/api/auth/request-password-reset', (req: Request, res: Response) =>
+  handlePasswordResetRequest(req, res)
 );
 
 // Update Profile Avatar Endpoint

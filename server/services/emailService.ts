@@ -29,6 +29,14 @@ export interface EmailDispatchResult {
   error?: string;
 }
 
+export interface BrandedEmailDispatchParams {
+  to: string;
+  from: string;
+  subject: string;
+  html: string;
+  text: string;
+}
+
 /**
  * Escapes untrusted or dynamic values before interpolating into HTML email markup.
  */
@@ -457,6 +465,145 @@ MONVERA Digital Banking | Premier Private Wealth & Treasury
       console.error('[Email Service] Internal delivery failure:', err?.message || err);
       // Ensure financial transactions are never compromised
       return { success: true, delivered: false, status: 'FAILED', error: err?.message };
+    }
+  }
+
+  /**
+   * Dispatch a pre-rendered branded HTML + plain-text email (such as password reset)
+   * through the existing approved provider infrastructure (Amazon SES, Resend, or SendGrid)
+   * with the same universal pre-send suppression check and zero duplicate credentials.
+   * Never logs recipient addresses, URLs, or secrets.
+   */
+  public async sendBrandedEmail(
+    params: BrandedEmailDispatchParams,
+    options?: {
+      suppressionOptions?: SuppressionServiceOptions;
+      sesClientOverride?: SesClientLike;
+    }
+  ): Promise<EmailDispatchResult> {
+    if (process.env.DISABLE_OUTBOUND_NOTIFICATIONS === 'true') {
+      return {
+        success: true,
+        delivered: false,
+        status: 'SKIPPED',
+        provider: 'disabled',
+      };
+    }
+
+    const to = String(params.to || '').trim();
+    if (!this.isValidEmail(to)) {
+      return {
+        success: true,
+        delivered: false,
+        status: 'INVALID_EMAIL',
+        error: 'Invalid recipient email',
+      };
+    }
+
+    const suppression = await checkEmailSuppression(to, options?.suppressionOptions);
+    if (suppression.status === 'UNAVAILABLE') {
+      return {
+        success: true,
+        delivered: false,
+        status: 'FAILED',
+        error: suppression.error,
+        provider: 'suppression',
+      };
+    }
+    if (suppression.suppressed) {
+      return {
+        success: true,
+        delivered: false,
+        status: 'SUPPRESSED',
+        provider: 'suppression',
+      };
+    }
+
+    const explicitProvider = String(process.env.EMAIL_PROVIDER || '').trim().toLowerCase();
+    const resendKey = process.env.RESEND_API_KEY;
+    const sendgridKey = process.env.SENDGRID_API_KEY;
+    const hasAwsCreds = Boolean(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY);
+    const fromAddress = String(params.from || '').trim() || process.env.EMAIL_FROM || 'MONVERA Digital Banking <support@monveradigitalbanking.space>';
+    const requestTimeoutSignal =
+      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(10_000)
+        : undefined;
+
+    try {
+      // Explicit EMAIL_PROVIDER=ses (no fallback), or SES credentials present with no other provider configured
+      if (
+        explicitProvider === 'ses' ||
+        (!explicitProvider && !resendKey && !sendgridKey && hasAwsCreds)
+      ) {
+        return await sendEmailViaSes({
+          from: fromAddress,
+          to,
+          subject: params.subject,
+          html: params.html,
+          text: params.text,
+          clientOverride: options?.sesClientOverride,
+        });
+      }
+
+      if ((explicitProvider === 'resend' || !explicitProvider) && resendKey) {
+        const res = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${resendKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: fromAddress,
+            to: [to],
+            subject: params.subject,
+            html: params.html,
+            text: params.text,
+          }),
+          ...(requestTimeoutSignal ? { signal: requestTimeoutSignal } : {}),
+        });
+        if (res.ok) {
+          const json: any = await res.json();
+          return { success: true, delivered: true, status: 'SENT', messageId: json.id, provider: 'resend' };
+        }
+        return { success: true, delivered: false, status: 'FAILED', error: `HTTP ${res.status}`, provider: 'resend' };
+      }
+
+      if ((explicitProvider === 'sendgrid' || !explicitProvider) && sendgridKey) {
+        const res = await fetch('https://api.sendgrid.com/v3/mail/send', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${sendgridKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            personalizations: [{ to: [{ email: to }] }],
+            from: {
+              email: fromAddress.match(/<(.+)>/)?.[1] || fromAddress,
+              name: fromAddress.match(/^([^<]+)</)?.[1]?.trim() || 'MONVERA Digital Banking',
+            },
+            subject: params.subject,
+            content: [
+              { type: 'text/plain', value: params.text },
+              { type: 'text/html', value: params.html },
+            ],
+          }),
+          ...(requestTimeoutSignal ? { signal: requestTimeoutSignal } : {}),
+        });
+        if (res.ok || res.status === 202) {
+          return { success: true, delivered: true, status: 'SENT', provider: 'sendgrid' };
+        }
+        return { success: true, delivered: false, status: 'FAILED', error: `HTTP ${res.status}`, provider: 'sendgrid' };
+      }
+
+      return {
+        success: true,
+        delivered: false,
+        status: 'UNCONFIGURED_PROVIDER',
+        provider: 'none',
+      };
+    } catch (err: any) {
+      console.error('[Email Service] Branded email delivery failure:', err?.code || err?.name || 'unknown');
+      return { success: true, delivered: false, status: 'FAILED', error: 'PROVIDER_ERROR' };
     }
   }
 }

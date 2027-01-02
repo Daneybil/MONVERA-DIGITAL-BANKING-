@@ -38,6 +38,7 @@ const ViewFallback: React.FC = () => (
 import { AuthModals } from './components/auth/AuthModals';
 import { LoginPage } from './components/auth/LoginPage';
 import { SignUpPage } from './components/auth/SignUpPage';
+import { PasswordResetActionPage } from './components/auth/PasswordResetActionPage';
 import { SendMoneyModal } from './components/dashboard/SendMoneyModal';
 import { ReceiveMoneyModal } from './components/dashboard/ReceiveMoneyModal';
 import { DepositModal } from './components/dashboard/DepositModal';
@@ -113,6 +114,30 @@ const AppContent: React.FC = () => {
       setIntendedGrantView();
     }
   }, [currentView, currentUser]);
+
+  // Dedicated Branded Password Reset Action Handler (/auth/action?mode=resetPassword&oobCode=...)
+  if (typeof window !== 'undefined') {
+    const params = new URLSearchParams(window.location.search);
+    const isPasswordResetAction =
+      window.location.pathname === '/auth/action' ||
+      (params.get('mode') === 'resetPassword' && Boolean(params.get('oobCode')));
+    if (isPasswordResetAction) {
+      return (
+        <PasswordResetActionPage
+          onGoToLogin={() => {
+            window.history.replaceState({}, '', '/');
+            setCurrentView('login');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          onGoHome={() => {
+            window.history.replaceState({}, '', '/');
+            setCurrentView('home');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+        />
+      );
+    }
+  }
 
   // Dedicated Monvera Bank Login Page
   if (currentView === 'login') {

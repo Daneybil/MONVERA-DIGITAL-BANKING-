@@ -5,7 +5,6 @@ import {
   signInWithCustomToken,
   signOut,
   sendEmailVerification,
-  sendPasswordResetEmail,
   onAuthStateChanged,
   User as FirebaseUser,
   multiFactor,
@@ -3105,36 +3104,28 @@ const unenrollTotpMfa = async (): Promise<{
         return { success: false, error: 'Please enter a valid registered email address.' };
       }
 
-      // 1. Send real Firebase password reset email
-      await sendPasswordResetEmail(auth, targetEmail);
-      console.log(`[Firebase Auth] Password reset email dispatched to ${targetEmail}`);
-
-      // 2. Also register with server notification ledger when signed in
-      if (auth?.currentUser) {
-        try {
-          await api.resetPassword({ emailOrAccount: targetEmail });
-        } catch (backendErr) {
-          console.warn('[Backend reset log note]:', backendErr);
-        }
+      // Dispatch ONE branded MONVERA password reset email via backend (Firebase Admin SDK + SES).
+      // Client-side sendPasswordResetEmail is intentionally removed to prevent duplicate/default Firebase emails.
+      const res = await api.requestPasswordReset({ email: targetEmail });
+      if (!res.success) {
+        return {
+          success: false,
+          error: res.error || 'Unable to send password reset email right now. Please try again later.',
+        };
       }
 
       return {
         success: true,
-        message: `Password reset instructions sent to ${targetEmail}. Please check your inbox or spam folder.`,
+        message:
+          res.message ||
+          'If an account is associated with that email address, password reset instructions have been sent.',
       };
     } catch (err: any) {
-      console.error('[Firebase Auth Password Reset Error]', err);
-      const code = err?.code;
-      if (code === 'auth/user-not-found') {
-        return { success: false, error: 'No Monvera account found with this email address.' };
-      }
-      if (code === 'auth/invalid-email') {
-        return { success: false, error: 'Please enter a valid email address.' };
-      }
-      if (code === 'auth/too-many-requests') {
-        return { success: false, error: 'Too many requests. Please wait a few moments before trying again.' };
-      }
-      return { success: false, error: err?.message || 'Failed to dispatch password reset email. Please try again.' };
+      console.error('[Password Reset Request Error]', err?.code || err?.name || 'unknown');
+      return {
+        success: false,
+        error: 'Unable to send password reset email right now. Please try again later.',
+      };
     }
   };
 
