@@ -68,6 +68,8 @@ export function getTrustedCorsOrigins(): Set<string> {
   // Known Monvera production/preview deployment domains (exact origins only)
   const staticTrustedOrigins = [
     'https://monvera-digital-banking-production-6b9a206d.up.railway.app',
+    'https://www.monveradigitalbanking.space',
+    'https://monveradigitalbanking.space',
   ];
   for (const orig of staticTrustedOrigins) {
     const normalized = normalizeOrigin(orig);
